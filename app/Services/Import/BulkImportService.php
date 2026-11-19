@@ -457,6 +457,32 @@ class BulkImportService
 
             $data = array_combine($header, array_map('trim', $row));
 
+            // Required employee code check for user import (stays staff-only)
+            if (empty($data['employee_code'])) {
+                $failed++;
+                $errors[] = [
+                    'row' => $rowIndex,
+                    'employee_code' => null,
+                    'username' => $data['username'] ?? null,
+                    'reason' => 'The employee code field is required for user import.',
+                    'errors' => ['The employee code field is required for user import.'],
+                ];
+                continue;
+            }
+
+            // User import stays staff-only
+            if (! empty($data['user_type']) && $data['user_type'] !== 'staff') {
+                $failed++;
+                $errors[] = [
+                    'row' => $rowIndex,
+                    'employee_code' => $data['employee_code'] ?? null,
+                    'username' => $data['username'] ?? null,
+                    'reason' => 'User import only supports staff accounts.',
+                    'errors' => ['User import only supports staff accounts.'],
+                ];
+                continue;
+            }
+
             // In-batch duplicate checks
             if (isset($seenUsernames[$data['username']])) {
                 $failed++;
@@ -593,7 +619,7 @@ class BulkImportService
                         'username' => $data['username'],
                         'email' => $data['email'],
                         'password' => Hash::make($rawPassword),
-                        'user_type' => $data['user_type'] ?: 'staff',
+                        'user_type' => 'staff',
                         'is_active' => isset($data['is_active']) ? filter_var($data['is_active'], FILTER_VALIDATE_BOOLEAN) : true,
                         'can_login' => isset($data['can_login']) ? filter_var($data['can_login'], FILTER_VALIDATE_BOOLEAN) : true,
                         'must_change_password' => true,

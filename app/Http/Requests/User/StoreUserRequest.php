@@ -26,6 +26,9 @@ class StoreUserRequest extends FormRequest
         if ($this->has('giam_role') && ! $this->has('roles')) {
             $this->merge(['roles' => [$this->input('giam_role')]]);
         }
+        if (! $this->has('user_type') && $this->filled('employee_code')) {
+            $this->merge(['user_type' => 'staff']);
+        }
     }
 
     /**
@@ -36,12 +39,19 @@ class StoreUserRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'employee_code' => ['required', 'string', 'exists:employees,employee_code', 'unique:users,employee_code'],
+            'user_type' => ['required', Rule::in(['staff', 'admin'])],
+            'employee_code' => [
+                'required_if:user_type,staff',
+                'prohibited_if:user_type,admin',
+                'nullable',
+                'string',
+                Rule::exists('employees', 'employee_code'),
+                Rule::unique('users', 'employee_code'),
+            ],
             'name' => ['required', 'string', 'max:255'],
             'username' => ['required', 'string', 'max:100', 'unique:users,username'],
             'email' => ['required', 'email', 'max:255', 'unique:users,email'],
             'password' => ['nullable', 'string', 'min:8'],
-            'user_type' => ['sometimes', Rule::in(['staff', 'admin', 'system'])],
             'can_login' => ['sometimes', 'boolean'],
             'is_active' => ['sometimes', 'boolean'],
             'roles' => ['required', 'array', 'min:1'],
@@ -64,10 +74,28 @@ class StoreUserRequest extends FormRequest
     }
 
     /**
-     * Configure the validator instance with soft-deleted account collision detection.
+     * Configure the validator instance with privilege escalation pre-check and soft-deleted collision detection.
      */
     public function withValidator(\Illuminate\Validation\Validator $validator): void
     {
+        $actor = $this->user();
+        $roles = $this->input('roles', []);
+        $grantAuthorityService = app(\App\Services\Rbac\PermissionGrantAuthorityService::class);
+
+        if (! empty($roles)) {
+            $targetRoles = \App\Models\Role::whereIn('name', (array) $roles)
+                ->where('guard_name', 'web')
+                ->with('permissions')
+                ->get();
+            if ($targetRoles->isNotEmpty()) {
+                $grantAuthorityService->validateRoleAssignment($actor, $targetRoles);
+            }
+        }
+
+        if ($this->input('user_type') === 'admin' && ! $grantAuthorityService->canManageAdminUser($actor)) {
+            throw new \Symfony\Component\HttpKernel\Exception\HttpException(403, 'Only Super Admin may create admin users.');
+        }
+
         $validator->after(function ($validator) {
             $employeeCode = $this->input('employee_code');
             if ($employeeCode) {

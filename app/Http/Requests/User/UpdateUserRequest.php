@@ -36,6 +36,9 @@ class UpdateUserRequest extends FormRequest
     public function rules(): array
     {
         $userId = $this->route('id') ?? $this->route('user');
+        if ($userId instanceof \App\Models\User) {
+            $userId = $userId->id;
+        }
 
         return [
             'version' => ['required', 'integer'], // Optimistic locking
@@ -43,7 +46,14 @@ class UpdateUserRequest extends FormRequest
             'name' => ['sometimes', 'required', 'string', 'max:255'],
             'email' => ['sometimes', 'required', 'email', 'max:255', Rule::unique('users')->ignore($userId)],
             'password' => ['nullable', 'string', 'min:8'],
-            'user_type' => ['sometimes', Rule::in(['staff', 'admin', 'system'])],
+            'user_type' => ['sometimes', 'required', Rule::in(['staff', 'admin'])],
+            'employee_code' => [
+                'sometimes',
+                'nullable',
+                'string',
+                Rule::exists('employees', 'employee_code'),
+                Rule::unique('users', 'employee_code')->ignore($userId),
+            ],
             'can_login' => ['sometimes', 'boolean'],
             'is_active' => ['sometimes', 'boolean'],
             'roles' => ['nullable', 'array'],
@@ -58,12 +68,53 @@ class UpdateUserRequest extends FormRequest
     {
         $validator->after(function ($validator) {
             $userId = $this->route('id') ?? $this->route('user');
-            $user = \App\Models\User::where('id', $userId)
-                ->orWhere('username', $userId)
-                ->first();
+            if ($userId instanceof \App\Models\User) {
+                $user = $userId;
+            } else {
+                $user = \App\Models\User::where('id', $userId)
+                    ->orWhere('username', $userId)
+                    ->first();
+            }
 
-            if ($user && $this->has('employee_code') && $this->input('employee_code') !== $user->employee_code) {
-                $validator->errors()->add('employee_code', 'The employee code is immutable and cannot be changed.');
+            if (! $user) {
+                return;
+            }
+
+            $newUserType = $this->input('user_type', $user->user_type);
+
+            if ($this->has('user_type') && $this->input('user_type') !== $user->user_type) {
+                // Converting user type
+                if ($user->user_type === 'staff' && $newUserType === 'admin') {
+                    if ($this->filled('employee_code')) {
+                        $validator->errors()->add('employee_code', 'The employee code field is prohibited when user type is admin.');
+                    }
+                } elseif ($user->user_type === 'admin' && $newUserType === 'staff') {
+                    if (! $this->filled('employee_code')) {
+                        $validator->errors()->add('employee_code', 'The employee code field is required when user type is staff.');
+                    }
+                }
+            } else {
+                // Not changing user type
+                if ($user->user_type === 'staff') {
+                    if ($this->has('employee_code') && $this->input('employee_code') !== $user->employee_code) {
+                        $validator->errors()->add('employee_code', 'The employee code is immutable and cannot be changed.');
+                    }
+                } elseif ($user->user_type === 'admin') {
+                    if ($this->filled('employee_code')) {
+                        $validator->errors()->add('employee_code', 'The employee code field is prohibited for admin users.');
+                    }
+                }
+            }
+
+            $employeeCode = $this->input('employee_code');
+            if ($employeeCode) {
+                $trashed = \App\Models\User::onlyTrashed()->where('employee_code', $employeeCode)->first();
+                if ($trashed) {
+                    $validator->errors()->add(
+                        'employee_code',
+                        "A soft-deleted account already exists with employee code '{$employeeCode}'. Restore the existing account (ID {$trashed->id}) to preserve identity continuity and audit history."
+                    );
+                }
             }
         });
     }

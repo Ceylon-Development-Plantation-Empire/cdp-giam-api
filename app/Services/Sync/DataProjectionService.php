@@ -46,6 +46,7 @@ class DataProjectionService
             'external_user_id' => (string) $user->id,
             'externalRef' => $user->employee_code ?: (string) $user->id,
             'employee_code' => $user->employee_code,
+            'user_type' => $user->user_type,
             'name' => $user->name,
             'username' => $user->username,
             'email' => $user->email,

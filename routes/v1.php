@@ -225,3 +225,4 @@ Route::prefix('v1')->group(function () {
             ->middleware('project.resource:provinces:read');
     });
 });
+

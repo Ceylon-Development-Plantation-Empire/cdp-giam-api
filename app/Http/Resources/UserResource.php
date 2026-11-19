@@ -27,13 +27,13 @@ class UserResource extends JsonResource
             'last_login_ip' => $this->last_login_ip,
             'failed_login_attempts' => $this->failed_login_attempts,
             'lockout_until' => $this->lockout_until?->toIso8601String(),
-            'employee' => $this->whenLoaded('employee', fn () => [
+            'employee' => $this->whenLoaded('employee', fn () => $this->employee ? [
                 'id' => $this->employee->id,
                 'full_name' => $this->employee->full_name,
                 'department_code' => $this->employee->department_code,
                 'designation_code' => $this->employee->designation_code,
                 'branch_code' => $this->employee->branch_code,
-            ]),
+            ] : null),
             'roles' => $this->whenLoaded('roles', fn () => $this->roles->pluck('name')),
             'permissions' => $this->whenLoaded('permissions', fn () => $this->getAllPermissions()->pluck('name')),
             'version' => $this->version,
