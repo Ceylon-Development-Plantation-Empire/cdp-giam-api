@@ -490,8 +490,9 @@ class UserCreationService
 
             if ($userTypeChanged) {
                 if ($oldUserType === 'staff' && $targetUserType === 'admin') {
-                    // Staff to Admin: Clear employee_code only. NEVER delete or modify the employee row.
+                    // Staff to Admin: Clear employee_code and employee_id. NEVER delete or modify the employee row.
                     $user->employee_code = null;
+                    $user->employee_id = null;
                     $user->user_type = 'admin';
 
                     $this->auditLogger->log(
@@ -527,6 +528,7 @@ class UserCreationService
                     }
 
                     $user->employee_code = $newEmployeeCode;
+                    $user->employee_id = $employee->id;
                     $user->user_type = 'staff';
 
                     $this->auditLogger->log(

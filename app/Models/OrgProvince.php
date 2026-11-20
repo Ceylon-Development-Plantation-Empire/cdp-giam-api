@@ -4,6 +4,7 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class OrgProvince extends Model
@@ -18,6 +19,8 @@ class OrgProvince extends Model
      * @var list<string>
      */
     protected $fillable = [
+        'country_id',
+        'country_code',
         'code',
         'name',
         'is_active',
@@ -31,8 +34,17 @@ class OrgProvince extends Model
     protected function casts(): array
     {
         return [
+            'country_id' => 'integer',
             'is_active' => 'boolean',
         ];
+    }
+
+    /**
+     * Get the country this province belongs to.
+     */
+    public function country(): BelongsTo
+    {
+        return $this->belongsTo(OrgCountry::class, 'country_id', 'id');
     }
 
     /**

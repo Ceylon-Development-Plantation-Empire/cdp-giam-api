@@ -23,6 +23,7 @@ class User extends Authenticatable
      * @var list<string>
      */
     protected $fillable = [
+        'employee_id',
         'employee_code',
         'name',
         'username',
@@ -60,6 +61,7 @@ class User extends Authenticatable
     protected function casts(): array
     {
         return [
+            'employee_id' => 'integer',
             'email_verified_at' => 'datetime',
             'last_login_at' => 'datetime',
             'lockout_until' => 'datetime',

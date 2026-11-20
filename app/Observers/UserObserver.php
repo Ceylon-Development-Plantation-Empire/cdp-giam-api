@@ -46,5 +46,18 @@ class UserObserver
                 ]);
             }
         }
+
+        // 3. Keep employee_id and employee_code synchronized
+        if ($user->user_type === 'admin') {
+            if (empty($user->employee_code)) {
+                $user->employee_id = null;
+            }
+        } else {
+            if (empty($user->employee_code) && ! empty($user->employee_id)) {
+                $user->employee_code = \App\Models\Employee::where('id', $user->employee_id)->value('employee_code');
+            } elseif (empty($user->employee_id) && ! empty($user->employee_code)) {
+                $user->employee_id = \App\Models\Employee::where('employee_code', $user->employee_code)->value('id');
+            }
+        }
     }
 }

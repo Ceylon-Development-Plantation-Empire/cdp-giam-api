@@ -19,6 +19,7 @@ class OrgRegion extends Model
      * @var list<string>
      */
     protected $fillable = [
+        'zonal_id',
         'zonal_code',
         'code',
         'name',
@@ -33,6 +34,7 @@ class OrgRegion extends Model
     protected function casts(): array
     {
         return [
+            'zonal_id' => 'integer',
             'is_active' => 'boolean',
         ];
     }
