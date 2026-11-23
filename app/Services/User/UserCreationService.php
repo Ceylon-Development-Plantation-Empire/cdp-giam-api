@@ -255,12 +255,21 @@ class UserCreationService
      */
     public function createUser(array $data, ?User $actor = null): User
     {
-        $rawPassword = $data['password'] ?? null;
-        if (empty($rawPassword)) {
-            $rawPassword = $this->securityService->generateTemporaryPassword();
+        $userType = $data['user_type'] ?? 'staff';
+
+        // Admin creation is restricted strictly to Super Admin
+        if ($userType === 'admin' && ! $this->grantAuthorityService->canManageAdminUser($actor)) {
+            throw new HttpException(403, 'Only Super Admin may create admin users.');
         }
 
-        $user = DB::transaction(function () use ($data, $actor, $rawPassword) {
+        $rawPassword = $data['password'] ?? null;
+        $isTemporaryPassword = false;
+        if (empty($rawPassword)) {
+            $rawPassword = $this->securityService->generateTemporaryPassword();
+            $isTemporaryPassword = true;
+        }
+
+        $user = DB::transaction(function () use ($data, $actor, $rawPassword, $isTemporaryPassword, $userType) {
             $roles = $data['roles'] ?? [];
             if (empty($roles)) {
                 throw new HttpException(422, 'A valid GIAM internal role must be explicitly selected.');
@@ -274,15 +283,15 @@ class UserCreationService
             $this->grantAuthorityService->validateRoleAssignment($actor, $targetRoles);
 
             $user = User::create([
-                'employee_code' => $data['employee_code'],
+                'employee_code' => $userType === 'admin' ? null : ($data['employee_code'] ?? null),
                 'name' => $data['name'],
                 'username' => $data['username'],
                 'email' => $data['email'],
                 'password' => Hash::make($rawPassword),
-                'user_type' => $data['user_type'] ?? 'staff',
+                'user_type' => $userType,
                 'is_active' => $data['is_active'] ?? true,
                 'can_login' => $data['can_login'] ?? true,
-                'must_change_password' => true,
+                'must_change_password' => $isTemporaryPassword || ! empty($data['must_change_password']),
                 'password_changed_at' => now(),
             ]);
 
@@ -293,7 +302,9 @@ class UserCreationService
                 entityType: 'User',
                 entityId: (string) $user->id,
                 beforeData: null,
-                afterData: $user->toArray(),
+                afterData: array_merge($user->toArray(), [
+                    'user_type' => $user->user_type,
+                ]),
                 status: 'SUCCESS',
                 actorUserId: $actor?->id
             );
@@ -455,7 +466,15 @@ class UserCreationService
      */
     public function updateUser(User $user, array $data, ?User $actor = null): User
     {
-        return DB::transaction(function () use ($user, $data, $actor) {
+        $targetUserType = $data['user_type'] ?? $user->user_type;
+        $isManagingAdmin = ($user->user_type === 'admin') || ($targetUserType === 'admin');
+
+        // Admin management / conversion is strictly restricted to Super Admin
+        if ($isManagingAdmin && ! $this->grantAuthorityService->canManageAdminUser($actor)) {
+            throw new HttpException(403, 'Only Super Admin may create or update admin users.');
+        }
+
+        return DB::transaction(function () use ($user, $data, $actor, $targetUserType) {
             $beforeData = $user->toArray();
 
             // Optimistic lock check
@@ -465,9 +484,82 @@ class UserCreationService
                 );
             }
 
-            // employee_code cannot be changed through edit/update
-            if (isset($data['employee_code']) && $data['employee_code'] !== $user->employee_code) {
-                throw new HttpException(422, 'The employee code is immutable and cannot be changed.');
+            $userTypeChanged = isset($data['user_type']) && $data['user_type'] !== $user->user_type;
+            $oldUserType = $user->user_type;
+            $oldEmployeeCode = $user->employee_code;
+
+            if ($userTypeChanged) {
+                if ($oldUserType === 'staff' && $targetUserType === 'admin') {
+                    // Staff to Admin: Clear employee_code and employee_id. NEVER delete or modify the employee row.
+                    $user->employee_code = null;
+                    $user->employee_id = null;
+                    $user->user_type = 'admin';
+
+                    $this->auditLogger->log(
+                        action: 'USER_TYPE_CHANGED',
+                        entityType: 'User',
+                        entityId: (string) $user->id,
+                        beforeData: [
+                            'user_type' => 'staff',
+                            'employee_code' => $oldEmployeeCode,
+                        ],
+                        afterData: [
+                            'user_type' => 'admin',
+                            'employee_code' => null,
+                        ],
+                        status: 'SUCCESS',
+                        actorUserId: $actor?->id
+                    );
+                } elseif ($oldUserType === 'admin' && $targetUserType === 'staff') {
+                    // Admin to Staff: Needs an existing, unlinked employee_code.
+                    $newEmployeeCode = $data['employee_code'] ?? null;
+                    if (! $newEmployeeCode) {
+                        throw new HttpException(422, 'An employee code is required to convert an admin user to staff.');
+                    }
+
+                    $employee = Employee::where('employee_code', $newEmployeeCode)->first();
+                    if (! $employee) {
+                        throw new HttpException(422, 'The selected employee code is invalid.');
+                    }
+
+                    $alreadyLinked = User::where('employee_code', $newEmployeeCode)->where('id', '!=', $user->id)->exists();
+                    if ($alreadyLinked) {
+                        throw new HttpException(422, 'The employee code has already been taken.');
+                    }
+
+                    $user->employee_code = $newEmployeeCode;
+                    $user->employee_id = $employee->id;
+                    $user->user_type = 'staff';
+
+                    $this->auditLogger->log(
+                        action: 'USER_TYPE_CHANGED',
+                        entityType: 'User',
+                        entityId: (string) $user->id,
+                        beforeData: [
+                            'user_type' => 'admin',
+                            'employee_code' => null,
+                        ],
+                        afterData: [
+                            'user_type' => 'staff',
+                            'employee_code' => $newEmployeeCode,
+                        ],
+                        status: 'SUCCESS',
+                        actorUserId: $actor?->id
+                    );
+                }
+            } else {
+                // Not changing user type
+                if ($user->user_type === 'staff') {
+                    // Staff employee_code is immutable
+                    if (isset($data['employee_code']) && $data['employee_code'] !== $user->employee_code) {
+                        throw new HttpException(422, 'The employee code is immutable and cannot be changed.');
+                    }
+                } elseif ($user->user_type === 'admin') {
+                    // Admin employee_code must be null
+                    if (! empty($data['employee_code'])) {
+                        throw new HttpException(422, 'Admin users cannot have an employee code.');
+                    }
+                }
             }
 
             // Privilege escalation and self-lockout validation
@@ -483,7 +575,7 @@ class UserCreationService
                 $user->syncRoles($data['roles']);
             }
 
-            $fillable = collect($data)->except(['roles', 'version', 'employee_code'])->filter(fn ($v) => $v !== null)->toArray();
+            $fillable = collect($data)->except(['roles', 'version', 'employee_code', 'user_type'])->filter(fn ($v) => $v !== null)->toArray();
             if (isset($fillable['password'])) {
                 $fillable['password'] = Hash::make($fillable['password']);
                 $fillable['password_changed_at'] = now();
@@ -491,18 +583,20 @@ class UserCreationService
             $user->fill($fillable);
             $user->save();
 
-            // Sync name/email back to employee if changed
-            $employee = $user->employee;
-            if ($employee) {
-                $empUpdates = [];
-                if (isset($data['name']) && $data['name'] !== $employee->full_name) {
-                    $empUpdates['full_name'] = $data['name'];
-                }
-                if (isset($data['email']) && $data['email'] !== $employee->email) {
-                    $empUpdates['email'] = $data['email'];
-                }
-                if (! empty($empUpdates)) {
-                    $employee->update($empUpdates);
+            // Sync name/email back to employee only if user is a staff user with linked employee and was not converted to admin
+            if ($user->user_type === 'staff' && ! $userTypeChanged) {
+                $employee = $user->employee;
+                if ($employee) {
+                    $empUpdates = [];
+                    if (isset($data['name']) && $data['name'] !== $employee->full_name) {
+                        $empUpdates['full_name'] = $data['name'];
+                    }
+                    if (isset($data['email']) && $data['email'] !== $employee->email) {
+                        $empUpdates['email'] = $data['email'];
+                    }
+                    if (! empty($empUpdates)) {
+                        $employee->update($empUpdates);
+                    }
                 }
             }
 

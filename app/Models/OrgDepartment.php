@@ -4,6 +4,7 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class OrgDepartment extends Model
@@ -20,6 +21,9 @@ class OrgDepartment extends Model
     protected $fillable = [
         'code',
         'name',
+        'description',
+        'head_id',
+        'head_code',
         'is_active',
     ];
 
@@ -31,12 +35,21 @@ class OrgDepartment extends Model
     protected function casts(): array
     {
         return [
+            'head_id' => 'integer',
             'is_active' => 'boolean',
         ];
     }
 
     /**
-     * Get the designations within this department.
+     * Get the head employee for this department.
+     */
+    public function head(): BelongsTo
+    {
+        return $this->belongsTo(Employee::class, 'head_id', 'id');
+    }
+
+    /**
+     * Get the designations under this department.
      */
     public function designations(): HasMany
     {

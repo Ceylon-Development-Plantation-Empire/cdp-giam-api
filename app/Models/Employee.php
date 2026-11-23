@@ -42,13 +42,23 @@ class Employee extends Model
         'whatsapp_number',
         'start_date',
         'end_date',
+        'joined_at',
         'is_active',
+        // Dual-Key hierarchy fields
+        'country_id',
+        'province_id',
         'province_code',
+        'zonal_id',
         'zonal_code',
+        'region_id',
         'region_code',
+        'branch_id',
         'branch_code',
+        'department_id',
         'department_code',
+        'designation_id',
         'designation_code',
+        'reporting_manager_id',
         'reporting_manager_code',
         'version',
     ];
@@ -64,8 +74,17 @@ class Employee extends Model
             'date_of_birth' => 'date',
             'start_date' => 'date',
             'end_date' => 'date',
+            'joined_at' => 'date',
             'have_whatsapp' => 'boolean',
             'is_active' => 'boolean',
+            'country_id' => 'integer',
+            'province_id' => 'integer',
+            'zonal_id' => 'integer',
+            'region_id' => 'integer',
+            'branch_id' => 'integer',
+            'department_id' => 'integer',
+            'designation_id' => 'integer',
+            'reporting_manager_id' => 'integer',
             'version' => 'integer',
         ];
     }
@@ -76,6 +95,14 @@ class Employee extends Model
     public function user(): HasOne
     {
         return $this->hasOne(User::class, 'employee_code', 'employee_code');
+    }
+
+    /**
+     * Get the organization country where the employee resides.
+     */
+    public function countryRelation(): BelongsTo
+    {
+        return $this->belongsTo(OrgCountry::class, 'country_id', 'id');
     }
 
     /**

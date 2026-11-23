@@ -304,7 +304,7 @@ class ProjectAccessAssignmentService
                 'project_id' => $projectId,
                 'operation' => 'REVOKE_ACCESS',
                 'payload' => [
-                    'externalRef' => $user->employee_code,
+                    'externalRef' => $user->employee_code ?: (string) $user->id,
                     'username' => $user->username,
                     'revocation_reason' => $reason,
                 ],

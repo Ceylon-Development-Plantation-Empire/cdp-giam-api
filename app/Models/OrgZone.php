@@ -19,6 +19,7 @@ class OrgZone extends Model
      * @var list<string>
      */
     protected $fillable = [
+        'province_id',
         'province_code',
         'code',
         'name',
@@ -33,6 +34,7 @@ class OrgZone extends Model
     protected function casts(): array
     {
         return [
+            'province_id' => 'integer',
             'is_active' => 'boolean',
         ];
     }

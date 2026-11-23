@@ -30,6 +30,9 @@ class SimpleJwtService
         $payload = self::base64UrlEncode(json_encode([
             'iss' => config('app.url', 'http://127.0.0.1:8000'),
             'sub' => $user->id,
+            'canonical_sub' => 'usr:' . $user->id,
+            'principal_type' => 'employee',
+            'guard' => 'web',
             'username' => $user->username,
             'employee_code' => $user->employee_code,
             'jti' => bin2hex(random_bytes(16)),
@@ -72,6 +75,27 @@ class SimpleJwtService
         }
 
         if (time() > $payload['exp']) {
+            return null;
+        }
+
+        // Verify guard
+        if (isset($payload['guard']) && $payload['guard'] !== 'web') {
+            return null;
+        }
+
+        // Canonical subject must begin with 'usr:' if present
+        if (isset($payload['canonical_sub']) && ! str_starts_with((string) $payload['canonical_sub'], 'usr:')) {
+            return null;
+        }
+
+        // Employee subject must be strictly integer or purely decimal digits string
+        // Strictly prevents PHP type coercion of UUIDs beginning with decimal digits (e.g. '123e4567-...')
+        if (! is_int($payload['sub']) && (! is_string($payload['sub']) || ! ctype_digit($payload['sub']))) {
+            return null;
+        }
+
+        $userId = (int) $payload['sub'];
+        if ($userId <= 0) {
             return null;
         }
 

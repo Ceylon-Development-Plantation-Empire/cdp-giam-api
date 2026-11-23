@@ -48,6 +48,10 @@ class EmployeeController extends Controller
             $query->where('is_active', $request->boolean('is_active'));
         }
 
+        if ($request->boolean('without_user')) {
+            $query->whereDoesntHave('user');
+        }
+
         $employees = $query->orderBy('created_at', 'desc')
                            ->paginate($request->integer('per_page', 15));
 

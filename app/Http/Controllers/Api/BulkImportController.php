@@ -15,96 +15,82 @@ class BulkImportController extends Controller
     ) {}
 
     /**
-     * Download plain Employee CSV template.
+     * Download CSV template for any specified entity.
+     */
+    public function downloadTemplate(string $entity): StreamedResponse
+    {
+        $headers = $this->importService->getTemplateHeaders($entity);
+        $filename = "vector_giam_{$entity}_template.csv";
+
+        return response()->streamDownload(function () use ($headers) {
+            $handle = fopen('php://output', 'w');
+            fputcsv($handle, $headers);
+            fclose($handle);
+        }, $filename, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+            'Content-Disposition' => "attachment; filename=\"{$filename}\"",
+        ]);
+    }
+
+    /**
+     * Universal bulk import for any specified entity.
+     */
+    public function import(string $entity, Request $request): JsonResponse
+    {
+        $request->validate([
+            'file' => 'required|file|mimes:csv,txt|max:20480',
+        ]);
+
+        try {
+            $result = $this->importService->importEntity(
+                entity: $entity,
+                file: $request->file('file'),
+                actor: $request->user()
+            );
+
+            return response()->json($result, 200);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+            return response()->json([
+                'message' => $e->getMessage(),
+                'error' => $e->getMessage(),
+            ], $e->getStatusCode());
+        } catch (\Exception $e) {
+            return response()->json([
+                'message' => $e->getMessage(),
+                'error' => $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    /**
+     * Legacy route: Download plain Employee CSV template.
      */
     public function downloadEmployeeTemplate(): StreamedResponse
     {
-        $headers = $this->importService->getEmployeeTemplateHeaders();
-        $filename = 'giam_employee_import_template.csv';
-
-        return response()->streamDownload(function () use ($headers) {
-            $handle = fopen('php://output', 'w');
-            fputcsv($handle, $headers);
-            fclose($handle);
-        }, $filename, [
-            'Content-Type' => 'text/csv; charset=UTF-8',
-            'Content-Disposition' => "attachment; filename=\"{$filename}\"",
-        ]);
+        return $this->downloadTemplate('employees');
     }
 
     /**
-     * Bulk import Employees from uploaded CSV.
+     * Legacy route: Bulk import Employees from uploaded CSV.
      */
     public function importEmployees(Request $request): JsonResponse
     {
-        $request->validate([
-            'file' => 'required|file|mimes:csv,txt|max:5120',
-        ]);
-
-        try {
-            $result = $this->importService->importEmployees(
-                file: $request->file('file'),
-                actor: $request->user()
-            );
-
-            return response()->json($result, 200);
-        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
-            return response()->json([
-                'message' => $e->getMessage(),
-                'error' => $e->getMessage(),
-            ], $e->getStatusCode());
-        } catch (\Exception $e) {
-            return response()->json([
-                'message' => $e->getMessage(),
-                'error' => $e->getMessage(),
-            ], 500);
-        }
+        return $this->import('employees', $request);
     }
 
     /**
-     * Download plain User / Principal CSV template (no plaintext password column).
+     * Legacy route: Download plain User / Principal CSV template.
      */
     public function downloadUserTemplate(): StreamedResponse
     {
-        $headers = $this->importService->getUserTemplateHeaders();
-        $filename = 'giam_principal_import_template.csv';
-
-        return response()->streamDownload(function () use ($headers) {
-            $handle = fopen('php://output', 'w');
-            fputcsv($handle, $headers);
-            fclose($handle);
-        }, $filename, [
-            'Content-Type' => 'text/csv; charset=UTF-8',
-            'Content-Disposition' => "attachment; filename=\"{$filename}\"",
-        ]);
+        return $this->downloadTemplate('users');
     }
 
     /**
-     * Bulk import Users / Principals from uploaded CSV.
+     * Legacy route: Bulk import Users / Principals from uploaded CSV.
      */
     public function importUsers(Request $request): JsonResponse
     {
-        $request->validate([
-            'file' => 'required|file|mimes:csv,txt|max:5120',
-        ]);
-
-        try {
-            $result = $this->importService->importUsers(
-                file: $request->file('file'),
-                actor: $request->user()
-            );
-
-            return response()->json($result, 200);
-        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
-            return response()->json([
-                'message' => $e->getMessage(),
-                'error' => $e->getMessage(),
-            ], $e->getStatusCode());
-        } catch (\Exception $e) {
-            return response()->json([
-                'message' => $e->getMessage(),
-                'error' => $e->getMessage(),
-            ], 500);
-        }
+        return $this->import('users', $request);
     }
 }

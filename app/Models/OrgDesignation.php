@@ -19,9 +19,13 @@ class OrgDesignation extends Model
      * @var list<string>
      */
     protected $fillable = [
+        'department_id',
         'department_code',
         'code',
         'name',
+        'level',
+        'order_weight',
+        'description',
         'is_active',
     ];
 
@@ -33,12 +37,14 @@ class OrgDesignation extends Model
     protected function casts(): array
     {
         return [
+            'department_id' => 'integer',
+            'order_weight' => 'integer',
             'is_active' => 'boolean',
         ];
     }
 
     /**
-     * Get the department that owns this designation.
+     * Get the parent department for this designation.
      */
     public function department(): BelongsTo
     {
@@ -53,4 +59,3 @@ class OrgDesignation extends Model
         return $this->hasMany(Employee::class, 'designation_code', 'code');
     }
 }
-

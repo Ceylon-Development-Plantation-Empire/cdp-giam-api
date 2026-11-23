@@ -2,6 +2,8 @@
 
 namespace App\Providers;
 
+use App\Models\User;
+use App\Observers\UserObserver;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
@@ -22,6 +24,9 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
+        // Model Observers
+        User::observe(UserObserver::class);
+
         // A. Auth limiter (login attempts)
         RateLimiter::for('auth', function (Request $request) {
             $identifier = (string) ($request->input('login') ?? $request->input('username') ?? $request->input('email') ?? 'guest');

@@ -9,6 +9,7 @@ use App\Http\Requests\User\UpdateUserStatusRequest;
 use App\Http\Resources\UserResource;
 use App\Models\User;
 use App\Services\Audit\AuditLoggerService;
+use App\Services\Rbac\PermissionGrantAuthorityService;
 use App\Services\User\UserCreationService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -18,7 +19,8 @@ class UserController extends Controller
 {
     public function __construct(
         protected UserCreationService $userCreationService,
-        protected AuditLoggerService $auditLogger
+        protected AuditLoggerService $auditLogger,
+        protected PermissionGrantAuthorityService $grantAuthorityService
     ) {}
 
     /**
@@ -60,6 +62,13 @@ class UserController extends Controller
      */
     public function store(StoreUserRequest $request): JsonResponse
     {
+        if ($request->input('user_type') === 'admin' && ! $this->grantAuthorityService->canManageAdminUser($request->user())) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Only Super Admin may create admin users.',
+            ], 403);
+        }
+
         $user = $this->userCreationService->createUser(
             $request->validated(),
             $request->user()
@@ -91,6 +100,13 @@ class UserController extends Controller
         $user = User::where('id', $id)
             ->orWhere('username', $id)
             ->firstOrFail();
+
+        $targetUserType = $request->input('user_type') ?? $user->user_type;
+        $isManagingAdmin = ($user->user_type === 'admin') || ($targetUserType === 'admin');
+
+        if ($isManagingAdmin && ! $this->grantAuthorityService->canManageAdminUser($request->user())) {
+            abort(403, 'Only Super Admin may create or update admin users.');
+        }
 
         $updated = $this->userCreationService->updateUser(
             $user,

@@ -33,6 +33,15 @@ class PermissionGrantAuthorityService
     }
 
     /**
+     * Check if an actor has authority to manage admin users (create, update, or convert).
+     * Strictly restricted to the bootstrap root identity (Super Admin).
+     */
+    public function canManageAdminUser(?User $actor): bool
+    {
+        return $this->isRootActor($actor);
+    }
+
+    /**
      * Get all unique effective permission names held by the actor across all assigned roles.
      *
      * @param User $actor

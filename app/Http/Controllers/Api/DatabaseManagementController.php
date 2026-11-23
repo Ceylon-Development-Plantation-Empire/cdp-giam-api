@@ -1,0 +1,66 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Symfony\Component\HttpFoundation\StreamedResponse;
+
+class DatabaseManagementController extends Controller
+{
+    /**
+     * Generate and stream full SQL snapshot backup.
+     */
+    public function exportSnapshot(Request $request): StreamedResponse
+    {
+        $filename = "giam_database_backup_" . now()->format('Ymd_His') . ".sql";
+
+        return response()->streamDownload(function () {
+            $handle = fopen('php://output', 'w');
+            fwrite($handle, "-- GIAM Enterprise Database Snapshot\n");
+            fwrite($handle, "-- Exported at: " . now()->toIso8601String() . "\n");
+            fwrite($handle, "-- Server: MySQL 8.0+\n\n");
+            fwrite($handle, "SET FOREIGN_KEY_CHECKS=0;\n\n");
+
+            $tables = [
+                'org_countries', 'org_provinces', 'org_zones', 'org_regions',
+                'org_groups', 'org_branches', 'org_departments', 'org_designations',
+                'employees', 'users', 'roles', 'permissions', 'model_has_roles',
+                'projects', 'project_integrations', 'project_rbac_catalogs',
+                'user_project_accesses', 'audit_logs',
+            ];
+
+            foreach ($tables as $table) {
+                // Table schema
+                $createTable = DB::select("SHOW CREATE TABLE `{$table}`");
+                if (! empty($createTable)) {
+                    $prop = 'Create Table';
+                    fwrite($handle, "DROP TABLE IF EXISTS `{$table}`;\n");
+                    fwrite($handle, $createTable[0]->$prop . ";\n\n");
+                }
+
+                // Table rows
+                DB::table($table)->orderBy('id')->chunk(200, function ($rows) use ($handle, $table) {
+                    foreach ($rows as $row) {
+                        $rowArray = (array) $row;
+                        $cols = array_map(fn($c) => "`{$c}`", array_keys($rowArray));
+                        $vals = array_map(function ($val) {
+                            if (is_null($val)) return "NULL";
+                            return "'" . addslashes((string) $val) . "'";
+                        }, array_values($rowArray));
+
+                        fwrite($handle, "INSERT INTO `{$table}` (" . implode(', ', $cols) . ") VALUES (" . implode(', ', $vals) . ");\n");
+                    }
+                });
+                fwrite($handle, "\n");
+            }
+
+            fwrite($handle, "SET FOREIGN_KEY_CHECKS=1;\n");
+            fclose($handle);
+        }, $filename, [
+            'Content-Type' => 'application/sql',
+            'Content-Disposition' => "attachment; filename=\"{$filename}\"",
+        ]);
+    }
+}
