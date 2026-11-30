@@ -64,8 +64,9 @@ class ProjectController extends Controller
             });
         }
 
+        $perPage = max(1, min(100, $request->integer('per_page', 15)));
         $projects = $query->orderBy('name', 'asc')
-                          ->paginate($request->integer('per_page', 15));
+                          ->paginate($perPage);
 
         return ProjectResource::collection($projects);
     }

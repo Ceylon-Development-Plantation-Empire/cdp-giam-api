@@ -89,7 +89,8 @@ class DataProjectionService
     }
 
     /**
-     * Propagate updated bcrypt credential verifier to all active assigned projects.
+     * Asynchronously propagate updated bcrypt credential verifier and monotonic credential_version
+     * to all active assigned projects via Transactional Outbox.
      * ZERO plaintext passwords transmitted.
      *
      * @param User $user
@@ -98,6 +99,11 @@ class DataProjectionService
      */
     public function syncCredentialChange(User $user, string $passwordHash): array
     {
+        // Increment monotonic credential version for distributed conflict resolution
+        $user->credential_version = ((int) ($user->credential_version ?? 0)) + 1;
+        $user->password_changed_at = now();
+        $user->save();
+
         $activeAccesses = UserProjectAccess::with('project.integration')
             ->where('user_id', $user->id)
             ->where('status', 'ACTIVE')
@@ -112,19 +118,31 @@ class DataProjectionService
             }
 
             try {
-                $client = $this->clientFactory->make($project, timeoutSeconds: 5);
-                $integration = $project->integration;
-                $hasNamespace = str_ends_with(rtrim($integration->api_base_url, '/'), '/api/giam/integration');
-                $prefix = $hasNamespace ? '' : '/api/giam/integration';
-
-                $res = $client->put("{$prefix}/users/{$user->id}/credential", [
-                    'password_verifier' => $passwordHash,
+                // Enqueue durable Transactional Outbox job for asynchronous downstream dispatch
+                $syncJob = \App\Models\SyncJob::create([
+                    'idempotency_key' => (string) \Illuminate\Support\Str::uuid(),
+                    'user_id' => $user->id,
+                    'project_id' => $project->id,
+                    'operation' => 'SYNC_CREDENTIAL',
+                    'payload' => [
+                        'giam_user_id' => $user->id,
+                        'externalRef' => $user->employee_code ?: (string) $user->id,
+                        'username' => $user->username,
+                        'password_verifier_encrypted' => \Illuminate\Support\Facades\Crypt::encryptString($passwordHash),
+                        'credential_version' => $user->credential_version,
+                        'must_change_password' => (bool) $user->must_change_password,
+                        'temp_password_expires_at' => $user->temp_password_expires_at?->toIso8601String(),
+                    ],
+                    'status' => 'PENDING',
+                    'attempt_count' => 0,
+                    'max_attempts' => 5,
                 ]);
 
-                $results[$project->code] = $res->successful() ? 'SUCCESS' : 'FAILED';
+                \App\Jobs\ExecuteSyncJob::dispatch($syncJob)->afterCommit();
+                $results[$project->code] = 'QUEUED';
             } catch (\Exception $e) {
-                Log::warning("Downstream credential propagation deferred for project [{$project->code}]: {$e->getMessage()}");
-                $results[$project->code] = 'DEFERRED';
+                Log::error("Failed to enqueue credential sync outbox job for project [{$project->code}]: {$e->getMessage()}");
+                $results[$project->code] = 'FAILED';
             }
         }
 

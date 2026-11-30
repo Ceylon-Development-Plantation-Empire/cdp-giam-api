@@ -56,6 +56,9 @@ class ProjectIntegration extends Model
         'allowed_resources',
         'allowed_resource_fields',
         'sync_enabled',
+        'master_data_distribution_enabled',
+        'master_data_receive_endpoint',
+        'supported_master_data_entities',
         'sso_enabled',
         'status',
         'previous_encrypted_client_secret',
@@ -65,6 +68,7 @@ class ProjectIntegration extends Model
         'last_verified_at',
         'last_health_check_at',
         'last_sync_catalog_at',
+        'last_master_data_sync_at',
     ];
 
     /**
@@ -90,12 +94,15 @@ class ProjectIntegration extends Model
             'allowed_user_fields' => 'array',
             'allowed_resources' => 'array',
             'allowed_resource_fields' => 'array',
+            'supported_master_data_entities' => 'array',
             'sync_enabled' => 'boolean',
+            'master_data_distribution_enabled' => 'boolean',
             'sso_enabled' => 'boolean',
             'previous_secret_expires_at' => 'datetime',
             'last_verified_at' => 'datetime',
             'last_health_check_at' => 'datetime',
             'last_sync_catalog_at' => 'datetime',
+            'last_master_data_sync_at' => 'datetime',
         ];
     }
 

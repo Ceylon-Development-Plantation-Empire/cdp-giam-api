@@ -7,7 +7,9 @@ use App\Models\UserProjectAccess;
 use App\Services\Audit\AuditLoggerService;
 use App\Services\Integration\ProjectClientFactory;
 use Exception;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 
 /**
@@ -108,6 +110,8 @@ class ProvisioningSyncWorker
             'UPDATE_USER' => "{$prefix}/users/{$externalRef}",
             'ASSIGN_ACCESS' => "{$prefix}/users/{$externalRef}/access",
             'REVOKE_ACCESS' => "{$prefix}/users/{$externalRef}",
+            'DEACTIVATE_USER' => "{$prefix}/users/{$externalRef}/status",
+            'SYNC_CREDENTIAL' => "{$prefix}/users/{$externalRef}/credential",
             default => "{$prefix}/users/{$externalRef}",
         };
 
@@ -122,6 +126,17 @@ class ProvisioningSyncWorker
         $errorMessage = null;
 
         try {
+            // Decrypt authenticated credential payload on-the-fly immediately before outbound TLS transmission
+            if (isset($outboundPayload['password_verifier_encrypted'])) {
+                try {
+                    $outboundPayload['password_verifier'] = Crypt::decryptString($outboundPayload['password_verifier_encrypted']);
+                    unset($outboundPayload['password_verifier_encrypted']);
+                } catch (\Throwable $e) {
+                    Log::critical("Decryption failed for sync_job [{$syncJob->id}]: " . $e->getMessage());
+                    throw new Exception('Credential payload decryption failed: unauthenticated or corrupted cipher.');
+                }
+            }
+
             $client = $this->clientFactory->make($project, timeoutSeconds: 10)
                 ->withHeaders([
                     'X-GIAM-Idempotency-Key' => $syncJob->idempotency_key,
@@ -132,6 +147,8 @@ class ProvisioningSyncWorker
                 'UPDATE_USER' => $client->put($endpoint, $outboundPayload),
                 'ASSIGN_ACCESS' => $client->patch($endpoint, $outboundPayload),
                 'REVOKE_ACCESS' => $client->delete($endpoint, $outboundPayload),
+                'DEACTIVATE_USER' => $client->post($endpoint, $outboundPayload),
+                'SYNC_CREDENTIAL' => $client->put($endpoint, $outboundPayload),
                 default => throw new Exception("Unsupported operation [{$syncJob->operation}]"),
             };
 
@@ -139,8 +156,18 @@ class ProvisioningSyncWorker
             $responseBody = Str::limit($response->body(), 2000, '');
 
             if ($response->successful()) {
+                // Sensitive credential redaction: purge verifier and encrypted ciphertext from durable outbox payload upon verified delivery
+                $cleanPayload = $syncJob->payload;
+                if (is_array($cleanPayload)) {
+                    unset($cleanPayload['password_verifier']);
+                    if (isset($cleanPayload['password_verifier_encrypted'])) {
+                        $cleanPayload['password_verifier_encrypted'] = '[REDACTED_POST_SYNC]';
+                    }
+                }
+
                 $syncJob->update([
                     'status' => 'SUCCESS',
+                    'payload' => $cleanPayload,
                     'http_status_code' => $statusCode,
                     'response_body' => $responseBody,
                     'last_error' => null,
@@ -162,17 +189,54 @@ class ProvisioningSyncWorker
                     } elseif ($syncJob->operation === 'REVOKE_ACCESS') {
                         $access->status = 'REVOKED';
                         $access->save();
+                    } elseif ($syncJob->operation === 'DEACTIVATE_USER') {
+                        if (isset($syncJob->payload['is_active']) && ! $syncJob->payload['is_active']) {
+                            $access->status = 'SUSPENDED';
+                            $access->save();
+                        }
                     }
                 }
 
-                // Securely push bcrypt verifier to dedicated credential endpoint upon CREATE_USER or ASSIGN_ACCESS
+                // Securely push bcrypt verifier, credential_version, and password state flags upon CREATE_USER or ASSIGN_ACCESS
                 if (in_array($syncJob->operation, ['CREATE_USER', 'ASSIGN_ACCESS']) && $user && ! empty($user->password)) {
+                    $credFailedReason = null;
                     try {
-                        $client->put("{$prefix}/users/{$user->id}/credential", [
+                        $credResponse = $client->put("{$prefix}/users/{$externalRef}/credential", [
                             'password_verifier' => $user->password,
+                            'credential_version' => $user->credential_version ?? 1,
+                            'must_change_password' => (bool) $user->must_change_password,
+                            'temp_password_expires_at' => $user->temp_password_expires_at?->toIso8601String(),
                         ]);
+                        if (! $credResponse->successful()) {
+                            $credFailedReason = "HTTP {$credResponse->status()}: " . Str::limit($credResponse->body(), 500, '');
+                        }
                     } catch (\Exception $e) {
-                        \Illuminate\Support\Facades\Log::warning("Initial credential push deferred for user {$user->id}: " . $e->getMessage());
+                        $credFailedReason = $e->getMessage();
+                    }
+
+                    if ($credFailedReason !== null) {
+                        Log::warning("Initial credential push failed for user {$user->id}, queuing SYNC_CREDENTIAL retry: {$credFailedReason}");
+                        $retryJob = SyncJob::create([
+                            'idempotency_key' => (string) Str::uuid(),
+                            'user_id' => $user->id,
+                            'project_id' => $project->id,
+                            'operation' => 'SYNC_CREDENTIAL',
+                            'payload' => [
+                                'giam_user_id' => $user->id,
+                                'externalRef' => $externalRef,
+                                'username' => $user->username,
+                                'password_verifier_encrypted' => Crypt::encryptString($user->password),
+                                'credential_version' => $user->credential_version ?? 1,
+                                'must_change_password' => (bool) $user->must_change_password,
+                                'temp_password_expires_at' => $user->temp_password_expires_at?->toIso8601String(),
+                            ],
+                            'status' => 'RETRYING',
+                            'attempt_count' => 1,
+                            'max_attempts' => 5,
+                            'last_error' => $credFailedReason,
+                            'next_retry_at' => now()->addMinute(),
+                        ]);
+                        \App\Jobs\ExecuteSyncJob::dispatch($retryJob)->delay(now()->addMinute())->afterCommit();
                     }
                 }
 

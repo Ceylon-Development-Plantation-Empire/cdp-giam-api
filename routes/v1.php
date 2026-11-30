@@ -9,6 +9,8 @@ use App\Http\Controllers\Api\DraftController;
 use App\Http\Controllers\Api\EmployeeController;
 use App\Http\Controllers\Api\GiamRbacController;
 use App\Http\Controllers\Api\Integrations\ProjectResourceController;
+use App\Http\Controllers\Api\Integrations\ReceiveMasterDataController;
+use App\Http\Controllers\Api\MasterDataDistributionController;
 use App\Http\Controllers\Api\OrganizationMasterDataController;
 use App\Http\Controllers\Api\PasswordResetAssistanceAdminController;
 use App\Http\Controllers\Api\ProjectAccessRequestController;
@@ -53,13 +55,16 @@ Route::prefix('v1')->group(function () {
 
     // Authenticated & Verified GIAM session or Bearer token endpoints
     Route::middleware([AuthenticateGiamSessionOrBearer::class, 'giam.can_login', 'throttle:api'])->group(function () {
-        // Auth session
+        // Auth session (accessible even when must_change_password is true)
         Route::prefix('auth')->group(function () {
             Route::post('/logout', [AuthController::class, 'logout']);
             Route::get('/me', [AuthController::class, 'me']);
             Route::post('/change-password', [AuthController::class, 'changePassword'])->middleware('throttle:password-reset');
-            Route::get('/my-projects', [AuthController::class, 'myProjects']);
         });
+
+        // All other authenticated routes require password change to be completed first
+        Route::middleware(['giam.password_changed'])->group(function () {
+            Route::get('/auth/my-projects', [AuthController::class, 'myProjects']);
 
         // Password Reset Assistance Administration
         Route::prefix('admin/password-reset-requests')->group(function () {
@@ -70,8 +75,8 @@ Route::prefix('v1')->group(function () {
 
         // Employees Management
         Route::prefix('employees')->group(function () {
-            Route::get('/template', [BulkImportController::class, 'downloadEmployeeTemplate'])->middleware('giam.permission:EMPLOYEE_CREATE');
-            Route::post('/bulk-import', [BulkImportController::class, 'importEmployees'])->middleware(['giam.permission:EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
+            Route::get('/template', [BulkImportController::class, 'downloadTemplate'])->defaults('entity', 'employees')->middleware('giam.permission:EMPLOYEE_CREATE');
+            Route::post('/bulk-import', [BulkImportController::class, 'import'])->defaults('entity', 'employees')->middleware(['giam.permission:EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
             Route::get('/', [EmployeeController::class, 'index'])->middleware('giam.permission:EMPLOYEE_VIEW,USER_VIEW');
             Route::post('/', [EmployeeController::class, 'store'])->middleware(['giam.permission:EMPLOYEE_CREATE,USER_CREATE', 'throttle:sensitive-writes']);
             Route::get('/{id}', [EmployeeController::class, 'show'])->middleware('giam.permission:EMPLOYEE_VIEW,USER_VIEW');
@@ -81,8 +86,8 @@ Route::prefix('v1')->group(function () {
 
         // Users Management & Drafts
         Route::prefix('users')->group(function () {
-            Route::get('/template', [BulkImportController::class, 'downloadUserTemplate'])->middleware('giam.permission:USER_CREATE');
-            Route::post('/bulk-import', [BulkImportController::class, 'importUsers'])->middleware(['giam.permission:USER_CREATE', 'throttle:sensitive-writes']);
+            Route::get('/template', [BulkImportController::class, 'downloadTemplate'])->defaults('entity', 'users')->middleware('giam.permission:USER_CREATE');
+            Route::post('/bulk-import', [BulkImportController::class, 'import'])->defaults('entity', 'users')->middleware(['giam.permission:USER_CREATE', 'throttle:sensitive-writes']);
 
             // Multi-step drafts
             Route::post('/drafts', [DraftController::class, 'store'])->middleware(['giam.permission:USER_CREATE', 'throttle:sensitive-writes']);
@@ -129,7 +134,6 @@ Route::prefix('v1')->group(function () {
             Route::put('/{id}/integration', [ProjectIntegrationController::class, 'update'])->middleware(['giam.permission:PROJECT_MANAGE', 'throttle:sensitive-writes']);
             Route::post('/{id}/health-check', [ProjectIntegrationController::class, 'healthCheck'])->middleware('giam.permission:PROJECT_MANAGE');
             Route::post('/{id}/integration/verify', [ProjectIntegrationController::class, 'verify'])->middleware(['giam.permission:PROJECT_MANAGE', 'throttle:sensitive-writes']);
-            Route::post('/{id}/integration/credentials', [ProjectIntegrationController::class, 'provisionCredentials'])->middleware(['giam.permission:PROJECT_MANAGE', 'throttle:sensitive-writes']);
             Route::post('/{id}/integration/credentials/provision', [ProjectIntegrationController::class, 'provisionCredentials'])->middleware(['giam.permission:PROJECT_MANAGE', 'throttle:sensitive-writes']);
             Route::post('/{id}/integration/credentials/rotate', [ProjectIntegrationController::class, 'rotateCredentials'])->middleware(['giam.permission:PROJECT_MANAGE', 'throttle:sensitive-writes']);
             Route::post('/{id}/integration/credentials/revoke', [ProjectIntegrationController::class, 'revokeCredentials'])->middleware(['giam.permission:PROJECT_MANAGE', 'throttle:sensitive-writes']);
@@ -202,6 +206,10 @@ Route::prefix('v1')->group(function () {
         // Universal Bulk Ingestion Hub
         Route::prefix('bulk-import')->group(function () {
             Route::get('/templates/{entity}', [BulkImportController::class, 'downloadTemplate'])->middleware('giam.permission:USER_CREATE,EMPLOYEE_CREATE');
+            Route::get('/readiness', [BulkImportController::class, 'getReadiness'])->middleware('giam.permission:USER_CREATE,EMPLOYEE_CREATE');
+            Route::get('/jobs', [BulkImportController::class, 'listJobs'])->middleware('giam.permission:USER_CREATE,EMPLOYEE_CREATE');
+            Route::get('/jobs/{uuid}', [BulkImportController::class, 'getJobStatus'])->middleware('giam.permission:USER_CREATE,EMPLOYEE_CREATE');
+            Route::get('/jobs/{uuid}/error-report', [BulkImportController::class, 'downloadErrorReport'])->middleware('giam.permission:USER_CREATE,EMPLOYEE_CREATE');
             Route::post('/{entity}', [BulkImportController::class, 'import'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
         });
 
@@ -258,6 +266,18 @@ Route::prefix('v1')->group(function () {
             // Employee Hierarchy Tree & Manager Assignment
             Route::get('/hierarchy', [OrganizationMasterDataController::class, 'hierarchy'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW');
             Route::put('/hierarchy/{id}/reporting-manager', [OrganizationMasterDataController::class, 'updateReportingManager'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
+
+            // Master Data Distribution Management
+            Route::prefix('distribution')->group(function () {
+                Route::get('/projects', [MasterDataDistributionController::class, 'projects'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW,PROJECT_VIEW');
+                Route::put('/projects/{projectId}', [MasterDataDistributionController::class, 'updateProjectConfig'])->middleware(['giam.permission:PROJECT_MANAGE', 'throttle:sensitive-writes']);
+                Route::get('/settings', [MasterDataDistributionController::class, 'settings'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW,PROJECT_VIEW');
+                Route::put('/settings', [MasterDataDistributionController::class, 'updateSettings'])->middleware(['giam.permission:PROJECT_MANAGE', 'throttle:sensitive-writes']);
+                Route::get('/failures', [MasterDataDistributionController::class, 'failures'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW,PROJECT_VIEW');
+                Route::post('/targets/{targetId}/retry', [MasterDataDistributionController::class, 'retry'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE,PROJECT_MANAGE', 'throttle:sensitive-writes']);
+            });
+            Route::get('/distributions', [MasterDataDistributionController::class, 'index'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW,PROJECT_VIEW');
+            Route::get('/distributions/{id}', [MasterDataDistributionController::class, 'show'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW,PROJECT_VIEW');
         });
 
         // Data Export Hub
@@ -269,6 +289,7 @@ Route::prefix('v1')->group(function () {
         // Database Management (Snapshot Backups)
         Route::prefix('database')->group(function () {
             Route::post('/export-sql', [DatabaseManagementController::class, 'exportSnapshot'])->middleware(['giam.permission:GIAM_ROLE_MANAGE', 'throttle:sensitive-writes']);
+        });
         });
     });
 
@@ -299,5 +320,9 @@ Route::prefix('v1')->group(function () {
         Route::get('/provinces', [ProjectResourceController::class, 'provinces'])
             ->middleware('project.resource:provinces:read');
     });
+
+    // Inbound Master Data Distribution Receiver (Authenticated via X-API-KEY)
+    Route::post('/integrations/master-data/receive', [ReceiveMasterDataController::class, 'receive'])
+        ->middleware(['project.api_key', 'throttle:project-resource-api']);
 });
 

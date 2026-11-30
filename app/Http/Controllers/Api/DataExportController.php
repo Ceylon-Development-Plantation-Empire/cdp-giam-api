@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Services\Report\CsvReportGenerator;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -11,6 +12,9 @@ use Symfony\Component\HttpKernel\Exception\HttpException;
 
 class DataExportController extends Controller
 {
+    /**
+     * Allowlist of exportable tables, covering master org entities, identity, RBAC, and projects.
+     */
     protected array $allowedTables = [
         'org_countries',
         'org_provinces',
@@ -23,15 +27,34 @@ class DataExportController extends Controller
         'employees',
         'users',
         'audit_logs',
+        'projects',
+        'project_roles',
+        'project_modules',
+        'project_permissions',
+        'user_project_access',
+        'user_project_roles',
     ];
 
     /**
-     * Export a single database table as CSV.
+     * Sensitive columns strictly excluded from any export.
+     */
+    protected array $sensitiveColumns = [
+        'password',
+        'remember_token',
+        'encrypted_client_secret',
+        'key_hash',
+        'client_secret',
+        'two_factor_secret',
+        'two_factor_recovery_codes',
+    ];
+
+    /**
+     * Export a single database table as CSV with O(1) memory, composite key defense, and formula injection sanitization.
      */
     public function exportTable(Request $request): StreamedResponse
     {
         $table = $request->input('table');
-        if (! in_array($table, $this->allowedTables)) {
+        if (! in_array($table, $this->allowedTables, true)) {
             throw new HttpException(404, "Table '{$table}' is not permitted for export.");
         }
 
@@ -39,20 +62,27 @@ class DataExportController extends Controller
 
         return response()->streamDownload(function () use ($table) {
             $handle = fopen('php://output', 'w');
+            fprintf($handle, chr(0xEF).chr(0xBB).chr(0xBF));
+
             $columns = Schema::getColumnListing($table);
 
-            // Filter out sensitive columns
-            $filteredColumns = array_diff($columns, ['password', 'remember_token']);
+            // Filter out sensitive credential columns
+            $filteredColumns = array_values(array_diff($columns, $this->sensitiveColumns));
             fputcsv($handle, $filteredColumns);
 
-            DB::table($table)->orderBy('id')->chunk(500, function ($rows) use ($handle, $filteredColumns) {
+            $query = DB::table($table);
+            if (Schema::hasColumn($table, 'id')) {
+                $query->orderBy('id');
+            }
+
+            $query->chunk(500, function ($rows) use ($handle, $filteredColumns) {
                 foreach ($rows as $row) {
                     $rowArray = (array) $row;
                     $line = [];
                     foreach ($filteredColumns as $col) {
                         $line[] = $rowArray[$col] ?? '';
                     }
-                    fputcsv($handle, $line);
+                    fputcsv($handle, CsvReportGenerator::sanitizeCsvRow($line));
                 }
             });
 
@@ -70,11 +100,13 @@ class DataExportController extends Controller
     {
         $tables = [];
         foreach ($this->allowedTables as $table) {
-            $tables[] = [
-                'table' => $table,
-                'name' => ucwords(str_replace(['org_', '_'], ['', ' '], $table)),
-                'count' => DB::table($table)->count(),
-            ];
+            if (Schema::hasTable($table)) {
+                $tables[] = [
+                    'table' => $table,
+                    'name' => ucwords(str_replace(['org_', '_'], ['', ' '], $table)),
+                    'count' => DB::table($table)->count(),
+                ];
+            }
         }
 
         return response()->json([

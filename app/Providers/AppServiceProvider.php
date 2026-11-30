@@ -30,7 +30,7 @@ class AppServiceProvider extends ServiceProvider
         // A. Auth limiter (login attempts)
         RateLimiter::for('auth', function (Request $request) {
             $identifier = (string) ($request->input('login') ?? $request->input('username') ?? $request->input('email') ?? 'guest');
-            $perMinute = (int) env('AUTH_RATE_LIMIT_PER_MINUTE', 60);
+            $perMinute = (int) config('app.auth_rate_limit_per_minute', 60);
             return Limit::perMinute($perMinute)->by($request->ip() . '|' . $identifier);
         });
 
@@ -73,7 +73,7 @@ class AppServiceProvider extends ServiceProvider
             $project = $request->attributes->get('authenticated_project');
             $apiKey = $request->attributes->get('authenticated_api_key');
             $identifier = $project ? 'proj_' . $project->id . '_key_' . ($apiKey?->id ?? 'unknown') : $request->ip();
-            $perMinute = (int) env('PROJECT_RESOURCE_RATE_LIMIT_PER_MINUTE', 120);
+            $perMinute = (int) config('app.project_resource_rate_limit_per_minute', 120);
             return Limit::perMinute($perMinute)->by($identifier);
         });
     }

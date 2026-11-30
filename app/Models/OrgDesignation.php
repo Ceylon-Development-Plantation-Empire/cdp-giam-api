@@ -25,6 +25,7 @@ class OrgDesignation extends Model
         'name',
         'level',
         'order_weight',
+        'is_top_level',
         'description',
         'is_active',
     ];
@@ -39,6 +40,7 @@ class OrgDesignation extends Model
         return [
             'department_id' => 'integer',
             'order_weight' => 'integer',
+            'is_top_level' => 'boolean',
             'is_active' => 'boolean',
         ];
     }
