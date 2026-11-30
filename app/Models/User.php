@@ -38,9 +38,13 @@ class User extends Authenticatable
         'failed_login_attempts',
         'lockout_until',
         'password_changed_at',
+        'password_change_count',
+        'password_change_window_start',
         'must_change_password',
+        'temp_password_expires_at',
         'self_service_reset_count',
         'version',
+        'credential_version',
     ];
 
     /**
@@ -66,13 +70,17 @@ class User extends Authenticatable
             'last_login_at' => 'datetime',
             'lockout_until' => 'datetime',
             'password_changed_at' => 'datetime',
+            'password_change_count' => 'integer',
+            'password_change_window_start' => 'datetime',
             'must_change_password' => 'boolean',
+            'temp_password_expires_at' => 'datetime',
             'self_service_reset_count' => 'integer',
             'password' => 'hashed',
             'is_active' => 'boolean',
             'can_login' => 'boolean',
             'failed_login_attempts' => 'integer',
             'version' => 'integer',
+            'credential_version' => 'integer',
         ];
     }
 

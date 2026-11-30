@@ -60,20 +60,20 @@ class UpdateEmployeeRequest extends FormRequest
             'l_name' => ['sometimes', 'required', 'string', 'max:100'],
             'full_name' => ['sometimes', 'required', 'string', 'max:255'],
             'name_with_initials' => ['sometimes', 'required', 'string', 'max:150'],
-            'employee_type' => ['sometimes', 'required', Rule::in(['permanent', 'contract', 'probation', 'intern', 'part_time'])],
-            'id_type' => ['sometimes', 'required', Rule::in(['nic', 'passport', 'driving_license'])],
+            'employee_type' => ['sometimes', 'required', Rule::in(\App\Support\CoreValidationRules::EMPLOYEE_TYPES)],
+            'id_type' => ['sometimes', 'required', Rule::in(\App\Support\CoreValidationRules::ID_TYPES)],
             'id_number' => array_merge($idNumberRules, [
                 Rule::unique('employees')->where(fn ($query) => $query->where('id_type', $idType))->ignore($employeeId),
             ]),
             'date_of_birth' => ['sometimes', 'required', 'date'],
-            'email' => ['sometimes', 'required', 'email', 'max:255'],
-            'phone' => ['sometimes', 'required', 'string', 'max:30'],
-            'address_line_1' => ['sometimes', 'required', 'string', 'max:255'],
-            'city' => ['sometimes', 'required', 'string', 'max:100'],
+            'email' => ['nullable', 'email', 'max:255'],
+            'phone' => ['nullable', 'string', 'max:30'],
+            'address_line_1' => ['nullable', 'string', 'max:255'],
+            'city' => ['nullable', 'string', 'max:100'],
             'state' => ['nullable', 'string', 'max:100'],
-            'country' => ['sometimes', 'required', 'string', 'max:100'],
+            'country' => ['nullable', 'string', 'max:100'],
             'postal_code' => ['nullable', 'string', 'max:20'],
-            'phone_primary' => ['sometimes', 'required', 'string', 'max:30'],
+            'phone_primary' => ['nullable', 'string', 'max:30'],
             'phone_secondary' => ['nullable', 'string', 'max:30'],
             'have_whatsapp' => ['boolean'],
             'whatsapp_number' => ['nullable', 'string', 'max:30'],
@@ -109,6 +109,13 @@ class UpdateEmployeeRequest extends FormRequest
             // Employee code must be immutable
             if ($this->has('employee_code') && $this->input('employee_code') !== $employee->employee_code) {
                 $validator->errors()->add('employee_code', 'The employee code is immutable and cannot be changed.');
+            }
+
+            // Shared core validation on effective values (format, hierarchy, reporting_manager / top-level)
+            $effective = array_merge($employee->toArray(), $this->all());
+            $coreErrors = \App\Support\CoreValidationRules::validateEmployeeCore($effective, false, null, $employee->id);
+            foreach ($coreErrors as $field => $msg) {
+                $validator->errors()->add($field, $msg);
             }
 
             // If official email is changing, verify users.email uniqueness for linked user

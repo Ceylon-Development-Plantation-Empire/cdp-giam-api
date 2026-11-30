@@ -22,7 +22,12 @@ class AuditLogResource extends JsonResource
                 'username' => $this->actor->username,
                 'name' => $this->actor->name,
                 'email' => $this->actor->email,
-            ] : null,
+            ] : (($this->actor_user_id || $this->actor_username || $this->actor_name) ? [
+                'id' => $this->actor_user_id,
+                'username' => $this->actor_username ?? 'historical-user',
+                'name' => $this->actor_name ?? 'Historical User',
+                'email' => null,
+            ] : null),
             'action' => $this->action,
             'entity_type' => $this->entity_type,
             'entity_id' => $this->entity_id,

@@ -105,10 +105,14 @@ class UserCreationService
 
                 $this->grantAuthorityService->validateRoleAssignment($actor, $targetRoles);
 
-                $rawPassword = $data['password'] ?? $this->securityService->generateTemporaryPassword();
+                $hasEmail = ! empty($employee->email);
+                $rawPassword = $data['password'] ?? ($hasEmail
+                    ? $this->securityService->generateTemporaryPassword()
+                    : $this->securityService->generateSmsTemporaryPassword());
                 $userType = $data['user_type'] ?? 'staff';
 
                 $user = User::create([
+                    'employee_id' => $employee->id,
                     'employee_code' => $employee->employee_code,
                     'name' => $employee->full_name,
                     'username' => $data['username'] ?? strtolower($employee->employee_code),
@@ -118,6 +122,7 @@ class UserCreationService
                     'is_active' => $employee->is_active ?? true,
                     'can_login' => $data['can_login'] ?? true,
                     'must_change_password' => true,
+                    'temp_password_expires_at' => now()->addHours(72),
                     'password_changed_at' => now(),
                 ]);
 
@@ -161,9 +166,13 @@ class UserCreationService
             return $employee->load('user');
         });
 
-        // After DB transaction commits: Deliver credential email safely outside transaction boundary
+        // After DB transaction commits: Deliver temporary password via email (preferred) or SMS
         if ($createdUser && $createdUserPassword) {
-            $this->sendNewAccountEmailSafe($createdUser, $createdUserPassword, $actor);
+            if ($createdUser->must_change_password) {
+                $this->securityService->deliverTemporaryPassword($createdUser, $createdUserPassword, false, $actor);
+            } elseif (! empty($createdUser->email)) {
+                $this->sendNewAccountEmailSafe($createdUser, $createdUserPassword, $actor);
+            }
         }
 
         return $employee;
@@ -182,6 +191,7 @@ class UserCreationService
     public function updateEmployee(Employee $employee, array $data, ?User $actor = null): Employee
     {
         return DB::transaction(function () use ($employee, $data, $actor) {
+            $employee = Employee::whereKey($employee->id)->lockForUpdate()->firstOrFail();
             $beforeData = $employee->toArray();
 
             // Check version explicitly before update to ensure lock
@@ -196,7 +206,7 @@ class UserCreationService
                 throw new HttpException(422, 'The employee code is immutable and cannot be changed.');
             }
 
-            $updateData = collect($data)->except(['employee_code', 'version'])->filter(fn ($v) => $v !== null)->toArray();
+            $updateData = collect($data)->except(['employee_code', 'version'])->toArray();
             $employee->fill($updateData);
             $employee->save();
 
@@ -263,10 +273,24 @@ class UserCreationService
         }
 
         $rawPassword = $data['password'] ?? null;
+        if ($userType === 'admin' && array_key_exists('send_credentials', $data)) {
+            $sendCredentials = (bool) $data['send_credentials'];
+            if (! $sendCredentials && empty($rawPassword)) {
+                throw new HttpException(422, 'Manual password is required when temporary password email delivery is disabled.');
+            }
+            if ($sendCredentials && ! empty($rawPassword)) {
+                throw new HttpException(422, 'Manual password cannot be provided when temporary password email delivery is selected.');
+            }
+        }
+
         $isTemporaryPassword = false;
         if (empty($rawPassword)) {
-            $rawPassword = $this->securityService->generateTemporaryPassword();
+            $rawPassword = empty($data['email'])
+                ? $this->securityService->generateSmsTemporaryPassword()
+                : $this->securityService->generateTemporaryPassword();
             $isTemporaryPassword = true;
+        } else {
+            $this->securityService->enforcePasswordPolicy((string) $rawPassword);
         }
 
         $user = DB::transaction(function () use ($data, $actor, $rawPassword, $isTemporaryPassword, $userType) {
@@ -282,16 +306,21 @@ class UserCreationService
 
             $this->grantAuthorityService->validateRoleAssignment($actor, $targetRoles);
 
+            $employeeCode = $userType === 'admin' ? null : ($data['employee_code'] ?? null);
+            $employeeId = $employeeCode ? Employee::where('employee_code', $employeeCode)->value('id') : null;
+
             $user = User::create([
-                'employee_code' => $userType === 'admin' ? null : ($data['employee_code'] ?? null),
+                'employee_id' => $employeeId,
+                'employee_code' => $employeeCode,
                 'name' => $data['name'],
                 'username' => $data['username'],
-                'email' => $data['email'],
+                'email' => ! empty($data['email']) ? $data['email'] : null,
                 'password' => Hash::make($rawPassword),
                 'user_type' => $userType,
                 'is_active' => $data['is_active'] ?? true,
                 'can_login' => $data['can_login'] ?? true,
-                'must_change_password' => $isTemporaryPassword || ! empty($data['must_change_password']),
+                'must_change_password' => true,
+                'temp_password_expires_at' => $isTemporaryPassword ? now()->addHours(72) : null,
                 'password_changed_at' => now(),
             ]);
 
@@ -312,8 +341,10 @@ class UserCreationService
             return $user->load(['employee', 'roles', 'permissions']);
         });
 
-        // After commit: Send notification without persisting plaintext password into queue
-        $this->sendNewAccountEmailSafe($user, $rawPassword, $actor);
+        // After commit: Deliver temporary password via email (preferred) or SMS only when GIAM generated it.
+        if ($isTemporaryPassword && $rawPassword) {
+            $this->securityService->deliverTemporaryPassword($user, $rawPassword, false, $actor);
+        }
 
         return $user;
     }
@@ -325,7 +356,7 @@ class UserCreationService
 
     protected function sendNewAccountEmailSafe(User $user, string $rawPassword, ?User $actor = null): bool
     {
-        $frontendUrl = config('app.frontend_url') ?? env('FRONTEND_URL', 'http://localhost:3000');
+        $frontendUrl = rtrim((string) config('app.frontend_url', 'http://localhost:3000'), '/');
         $loginUrl = rtrim($frontendUrl, '/') . '/login';
 
         try {
@@ -407,13 +438,16 @@ class UserCreationService
             throw new HttpException(422, 'Cannot resend credentials for an inactive or disabled user.');
         }
 
-        // Generate a fresh cryptographically secure temporary password
-        $newTempPassword = $this->securityService->generateTemporaryPassword();
+        // Generate a fresh cryptographically secure temporary password (SMS-safe if no email)
+        $newTempPassword = empty($user->email)
+            ? $this->securityService->generateSmsTemporaryPassword()
+            : $this->securityService->generateTemporaryPassword();
 
         // Atomically update password hash, force password change, invalidate previous credentials
         DB::transaction(function () use ($user, $newTempPassword, $actor) {
             $user->password = Hash::make($newTempPassword);
             $user->must_change_password = true;
+            $user->temp_password_expires_at = now()->addHours(72);
             $user->password_changed_at = now();
             $user->failed_login_attempts = 0;
             $user->lockout_until = null;
@@ -429,6 +463,7 @@ class UserCreationService
                     'username' => $user->username,
                     'email' => $user->email,
                     'must_change_password' => true,
+                    'temp_password_expires_at' => $user->temp_password_expires_at?->toIso8601String(),
                 ],
                 status: 'SUCCESS',
                 actorUserId: $actor?->id
@@ -442,15 +477,19 @@ class UserCreationService
         // 1. Synchronize credential change to Centrix / active projects
         $this->dataProjectionService->syncCredentialChange($user, $user->password);
 
-        // 2. Dispatch credentials mail to user's official email
-        $mailSent = $this->sendNewAccountEmailSafe($user, $newTempPassword, $actor);
+        // 2. Dispatch credentials via email (preferred) or SMS fallback
+        $channel = $this->securityService->deliverTemporaryPassword($user, $newTempPassword, true, $actor);
+        $delivery = $user->credential_delivery ?? ['status' => 'submitted', 'channel' => $channel];
+        $delivered = ($delivery['status'] ?? null) === 'submitted';
 
         return [
             'status' => 'success',
-            'message' => $mailSent
-                ? 'New temporary credentials generated and dispatched to the user\'s official email address.'
-                : 'New temporary credentials generated, but email delivery encountered an issue. Please verify mail transport logs.',
-            'mail_submitted' => $mailSent,
+            'message' => $delivery['message'] ?? ($delivered
+                ? "New temporary credentials generated and dispatched via {$channel}."
+                : 'New temporary credentials generated, but delivery encountered an issue.'),
+            'channel' => $channel,
+            'mail_submitted' => $channel === 'email' && $delivered,
+            'credential_delivery' => $delivery,
         ];
     }
 
@@ -475,6 +514,8 @@ class UserCreationService
         }
 
         return DB::transaction(function () use ($user, $data, $actor, $targetUserType) {
+            // Pessimistic row lock to serialize concurrent updates and activations
+            $user = User::where('id', $user->id)->lockForUpdate()->firstOrFail();
             $beforeData = $user->toArray();
 
             // Optimistic lock check
@@ -575,8 +616,14 @@ class UserCreationService
                 $user->syncRoles($data['roles']);
             }
 
-            $fillable = collect($data)->except(['roles', 'version', 'employee_code', 'user_type'])->filter(fn ($v) => $v !== null)->toArray();
+            $emailChanged = isset($data['email']) && strtolower(trim((string) $data['email'])) !== strtolower(trim((string) $user->email));
+
+            $fillable = collect($data)->except(['roles', 'version', 'employee_code', 'user_type'])->toArray();
+            if (array_key_exists('password', $fillable) && $fillable['password'] === null) {
+                unset($fillable['password']);
+            }
             if (isset($fillable['password'])) {
+                $this->securityService->enforcePasswordPolicy((string) $fillable['password']);
                 $fillable['password'] = Hash::make($fillable['password']);
                 $fillable['password_changed_at'] = now();
             }
@@ -616,7 +663,11 @@ class UserCreationService
             }
 
             // Trigger downstream update sync for active project accesses
-            $this->syncActiveProjects($user->fresh());
+            $freshUser = $user->fresh();
+            $this->syncActiveProjects($freshUser);
+            if (isset($fillable['password'])) {
+                $this->dataProjectionService->syncCredentialChange($freshUser, $freshUser->password);
+            }
 
             return $user->fresh(['employee', 'roles', 'permissions']);
         });
@@ -710,11 +761,13 @@ class UserCreationService
                 actorUserId: $actor?->id
             );
 
-            // Propagate status change to connected downstream projects with ACTIVE access
+            // Asynchronously propagate status change to connected downstream projects via Transactional Outbox
             $activeAccesses = \App\Models\UserProjectAccess::with('project.integration')
                 ->where('user_id', $user->id)
-                ->where('status', 'ACTIVE')
+                ->whereIn('status', ['ACTIVE', 'SUSPENDED'])
                 ->get();
+
+            $isDeactivation = (! $user->is_active || ! $user->can_login);
 
             foreach ($activeAccesses as $access) {
                 $project = $access->project;
@@ -722,19 +775,42 @@ class UserCreationService
                     continue;
                 }
 
-                try {
-                    $client = $this->clientFactory->make($project, timeoutSeconds: 3);
-                    $integration = $project->integration;
-                    $hasNamespace = str_ends_with(rtrim($integration->api_base_url, '/'), '/api/giam/integration');
-                    $prefix = $hasNamespace ? '' : '/api/giam/integration';
+                // If user is deactivated, mark access record as SUSPENDED
+                if ($isDeactivation && $access->status === 'ACTIVE') {
+                    $access->status = 'SUSPENDED';
+                    $access->save();
+                } elseif (! $isDeactivation && $access->status === 'SUSPENDED') {
+                    $access->status = 'ACTIVE';
+                    $access->save();
+                }
 
-                    $client->post("{$prefix}/users/{$user->id}/status", [
+                $payload = $isDeactivation
+                    ? [
+                        'giam_user_id' => $user->id,
+                        'externalRef' => $user->employee_code ?: (string) $user->id,
+                        'username' => $user->username,
                         'is_active' => (bool) $user->is_active,
                         'can_login' => (bool) $user->can_login,
-                    ]);
-                } catch (\Exception $e) {
-                    \Illuminate\Support\Facades\Log::warning("Downstream status sync deferred for project [{$project->code}]: {$e->getMessage()}");
-                }
+                    ]
+                    : $this->dataProjectionService->project(
+                        $user,
+                        $project,
+                        $access->roles()->pluck('project_roles.id')->all(),
+                        $access->permissions()->pluck('project_permissions.id')->all()
+                    );
+
+                $syncJob = \App\Models\SyncJob::create([
+                    'idempotency_key' => (string) \Illuminate\Support\Str::uuid(),
+                    'user_id' => $user->id,
+                    'project_id' => $project->id,
+                    'operation' => $isDeactivation ? 'DEACTIVATE_USER' : 'UPDATE_USER',
+                    'payload' => $payload,
+                    'status' => 'PENDING',
+                    'attempt_count' => 0,
+                    'max_attempts' => 5,
+                ]);
+
+                \App\Jobs\ExecuteSyncJob::dispatch($syncJob)->afterCommit();
             }
 
             return $user->fresh(['employee', 'roles', 'permissions']);

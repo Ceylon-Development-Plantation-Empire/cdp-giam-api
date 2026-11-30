@@ -39,7 +39,7 @@ class StoreUserRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'user_type' => ['required', Rule::in(['staff', 'admin'])],
+            'user_type' => ['required', Rule::in(\App\Support\CoreValidationRules::USER_TYPES)],
             'employee_code' => [
                 'required_if:user_type,staff',
                 'prohibited_if:user_type,admin',
@@ -50,8 +50,9 @@ class StoreUserRequest extends FormRequest
             ],
             'name' => ['required', 'string', 'max:255'],
             'username' => ['required', 'string', 'max:100', 'unique:users,username'],
-            'email' => ['required', 'email', 'max:255', 'unique:users,email'],
+            'email' => ['nullable', 'required_if:user_type,admin', 'email', 'max:255', 'unique:users,email'],
             'password' => ['nullable', 'string', 'min:8'],
+            'send_credentials' => ['sometimes', 'boolean'],
             'can_login' => ['sometimes', 'boolean'],
             'is_active' => ['sometimes', 'boolean'],
             'roles' => ['required', 'array', 'min:1'],
@@ -128,6 +129,21 @@ class StoreUserRequest extends FormRequest
                         'email',
                         "A soft-deleted account already exists with email '{$email}'. Restore the existing account (ID {$trashedEmail->id}) to preserve identity continuity and audit history."
                     );
+                }
+            }
+
+            if ($this->input('user_type') === 'staff' && trim((string) $email) === '' && $employeeCode) {
+                $empPhone = \App\Models\Employee::where('employee_code', $employeeCode)->value('phone_primary');
+                if (trim((string) $empPhone) === '') {
+                    $validator->errors()->add('email', 'Either user email or linked employee phone_primary is required for staff users.');
+                }
+            }
+
+            if ($this->input('user_type') === 'admin' && $this->has('send_credentials')) {
+                if (! $this->boolean('send_credentials') && ! $this->filled('password')) {
+                    $validator->errors()->add('password', 'Manual password is required when temporary password email delivery is disabled.');
+                } elseif ($this->boolean('send_credentials') && $this->filled('password')) {
+                    $validator->errors()->add('password', 'Manual password cannot be provided when temporary password email delivery is selected.');
                 }
             }
         });

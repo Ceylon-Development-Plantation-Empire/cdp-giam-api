@@ -29,17 +29,22 @@ class GiamRbacController extends Controller
     public function hierarchy(Request $request): JsonResponse
     {
         $actor = $request->user();
+        $isRoot = $this->grantAuthorityService->isRootActor($actor);
+        $effectivePerms = $isRoot
+            ? []
+            : array_flip($this->grantAuthorityService->getEffectivePermissions($actor)->all());
+
         $modules = GiamModule::with(['permissionGroups.permissions'])
             ->orderBy('order_index')
             ->get();
 
-        $data = $modules->map(function ($mod) use ($actor) {
+        $data = $modules->map(function ($mod) use ($isRoot, $effectivePerms) {
             $modData = $mod->toArray();
             if (isset($modData['permission_groups'])) {
                 foreach ($modData['permission_groups'] as &$group) {
                     if (isset($group['permissions'])) {
                         foreach ($group['permissions'] as &$perm) {
-                            $perm['is_grantable'] = $this->grantAuthorityService->canGrantPermission($actor, $perm['name']);
+                            $perm['is_grantable'] = $isRoot || isset($effectivePerms[$perm['name']]);
                         }
                     }
                 }
@@ -59,11 +64,22 @@ class GiamRbacController extends Controller
     public function roles(Request $request): JsonResponse
     {
         $actor = $request->user();
+        $isRoot = $this->grantAuthorityService->isRootActor($actor);
+        $effectivePerms = $isRoot
+            ? []
+            : array_flip($this->grantAuthorityService->getEffectivePermissions($actor)->all());
+
         $roles = Role::where('guard_name', 'web')
             ->with(['permissions.permissionGroup.module'])
             ->get();
 
-        $data = $roles->map(function ($role) use ($actor) {
+        $roleCounts = DB::table('model_has_roles')
+            ->where('model_type', User::class)
+            ->select('role_id', DB::raw('COUNT(*) as aggregate'))
+            ->groupBy('role_id')
+            ->pluck('aggregate', 'role_id');
+
+        $data = $roles->map(function ($role) use ($isRoot, $effectivePerms, $roleCounts) {
             $permissions = $role->permissions;
 
             // Group permissions by module and permission group
@@ -109,17 +125,29 @@ class GiamRbacController extends Controller
                 return $mod;
             }, $modulesMap));
 
+            $permNames = $permissions->pluck('name')->toArray();
+            $isGrantable = $isRoot;
+            if (! $isGrantable && $role->name !== 'Super Admin') {
+                $isGrantable = true;
+                foreach ($permNames as $pName) {
+                    if (! isset($effectivePerms[$pName])) {
+                        $isGrantable = false;
+                        break;
+                    }
+                }
+            }
+
             return [
                 'id' => $role->id,
                 'name' => $role->name,
                 'description' => $role->description,
                 'is_system_reserved' => (bool) $role->is_system_reserved,
-                'is_grantable' => $this->grantAuthorityService->canAssignRoles($actor, collect([$role])),
-                'permission_names' => $permissions->pluck('name')->toArray(),
+                'is_grantable' => $isGrantable,
+                'permission_names' => $permNames,
                 'permission_ids' => $permissions->pluck('id')->toArray(),
                 'modules_count' => count($resolvedModules),
                 'permissions_count' => $permissions->count(),
-                'principals_count' => User::role($role->name)->count(),
+                'principals_count' => (int) ($roleCounts[$role->id] ?? 0),
                 'modules' => $resolvedModules,
             ];
         });
@@ -643,6 +671,15 @@ class GiamRbacController extends Controller
 
         if (isset($validated['name'])) {
             $validated['name'] = strtoupper($validated['name']);
+            $systemPermissions = [
+                'GIAM_ROLE_MANAGE', 'GIAM_ROLE_VIEW', 'USER_VIEW', 'USER_CREATE', 'USER_UPDATE',
+                'USER_DEACTIVATE', 'EMPLOYEE_VIEW', 'EMPLOYEE_CREATE', 'EMPLOYEE_UPDATE',
+                'PROJECT_VIEW', 'PROJECT_MANAGE', 'ACCESS_VIEW', 'ACCESS_ASSIGN', 'ACCESS_REVOKE',
+                'AUDIT_VIEW', 'REPORT_VIEW', 'REPORT_EXPORT',
+            ];
+            if ($validated['name'] !== $permission->name && in_array($permission->name, $systemPermissions, true)) {
+                throw new HttpException(422, "System permission [{$permission->name}] cannot be renamed.");
+            }
         }
 
         $before = $permission->toArray();

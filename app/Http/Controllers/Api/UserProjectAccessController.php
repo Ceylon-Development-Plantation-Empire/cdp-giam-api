@@ -21,15 +21,20 @@ class UserProjectAccessController extends Controller
         protected ProjectAccessAssignmentService $accessService
     ) {}
 
+    protected function findUser(int|string $userId): User
+    {
+        return ctype_digit((string) $userId)
+            ? User::where('id', (int) $userId)->firstOrFail()
+            : User::where('username', (string) $userId)->firstOrFail();
+    }
+
     /**
      * List project access assignments for one Principal.
      * High-performance, paginated summary view (eager loads project & roles only, excludes full permission catalogs).
      */
     public function index(Request $request, int|string $userId): AnonymousResourceCollection
     {
-        $user = User::where('id', $userId)
-            ->orWhere('username', $userId)
-            ->firstOrFail();
+        $user = $this->findUser($userId);
 
         $perPage = (int) $request->input('per_page', 15);
         if ($perPage < 1) {
@@ -51,9 +56,7 @@ class UserProjectAccessController extends Controller
      */
     public function store(AssignProjectAccessRequest $request, int|string $userId): JsonResponse
     {
-        $user = User::where('id', $userId)
-            ->orWhere('username', $userId)
-            ->firstOrFail();
+        $user = $this->findUser($userId);
 
         $access = $this->accessService->assignAccess(
             user: $user,
@@ -75,9 +78,7 @@ class UserProjectAccessController extends Controller
      */
     public function show(Request $request, int|string $userId, int $projectId): JsonResponse
     {
-        $user = User::where('id', $userId)
-            ->orWhere('username', $userId)
-            ->firstOrFail();
+        $user = $this->findUser($userId);
 
         $access = UserProjectAccess::with(['project', 'roles', 'permissions'])
             ->where('user_id', $user->id)
@@ -98,9 +99,7 @@ class UserProjectAccessController extends Controller
         int|string $userId,
         int $projectId
     ): JsonResponse {
-        $user = User::where('id', $userId)
-            ->orWhere('username', $userId)
-            ->firstOrFail();
+        $user = $this->findUser($userId);
 
         $access = $this->accessService->assignAccess(
             user: $user,
@@ -121,9 +120,7 @@ class UserProjectAccessController extends Controller
      */
     public function destroy(RevokeProjectAccessRequest $request, int|string $userId, int $projectId): JsonResponse
     {
-        $user = User::where('id', $userId)
-            ->orWhere('username', $userId)
-            ->firstOrFail();
+        $user = $this->findUser($userId);
 
         $access = $this->accessService->revokeAccess(
             user: $user,

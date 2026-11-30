@@ -63,12 +63,16 @@ class AuditLoggerService
         $req = $request ?? request();
 
         $actorId = $actorUserId ?? Auth::id();
+        $actorModel = $actorId ? (\App\Models\User::find($actorId)) : null;
         $ip = $req ? $req->ip() : '127.0.0.1';
         $userAgent = $req ? Str::limit($req->userAgent(), 255, '') : null;
         $requestId = $req ? ($req->header('X-Correlation-ID') ?? $req->header('X-Request-ID') ?? (string) Str::uuid()) : (string) Str::uuid();
 
         return AuditLog::create([
             'actor_user_id' => $actorId,
+            'actor_username' => $actorModel?->username,
+            'actor_name' => $actorModel?->name,
+            'actor_user_type' => $actorModel?->user_type,
             'action' => $action,
             'entity_type' => $entityType,
             'entity_id' => $entityId,
