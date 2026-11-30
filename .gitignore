@@ -29,3 +29,6 @@ coverage/
 *.log
 Thumbs.db
 .DS_Store
+*.zip
+*.sql
+/storage/app/private/*
