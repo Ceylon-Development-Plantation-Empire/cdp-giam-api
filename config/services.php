@@ -56,7 +56,7 @@ return [
     ],
 
     'project_api_keys' => [
-        'pepper' => env('GIAM_API_KEY_PEPPER', env('APP_KEY')),
+        'pepper' => env('GIAM_API_KEY_PEPPER', env('APP_ENV') === 'production' ? '' : env('APP_KEY')),
     ],
 
 ];

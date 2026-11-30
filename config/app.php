@@ -57,6 +57,10 @@ return [
     'url' => env('APP_URL', 'http://localhost'),
 
     'frontend_url' => env('FRONTEND_URL', 'http://localhost:3000'),
+    'allow_http_integrations' => (bool) env('ALLOW_HTTP_INTEGRATIONS', false),
+    'allow_local_integrations' => (bool) env('ALLOW_LOCAL_INTEGRATIONS', false),
+    'auth_rate_limit_per_minute' => (int) env('AUTH_RATE_LIMIT_PER_MINUTE', 60),
+    'project_resource_rate_limit_per_minute' => (int) env('PROJECT_RESOURCE_RATE_LIMIT_PER_MINUTE', 120),
 
     /*
     |--------------------------------------------------------------------------

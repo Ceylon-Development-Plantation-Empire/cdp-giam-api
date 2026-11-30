@@ -14,12 +14,16 @@ return Application::configure(basePath: dirname(__DIR__))
     ->withMiddleware(function (Middleware $middleware) {
         $middleware->alias([
             'giam.can_login' => \App\Http\Middleware\EnsureUserCanLogin::class,
+            'giam.password_changed' => \App\Http\Middleware\EnsurePasswordChanged::class,
             'giam.permission' => \App\Http\Middleware\RequireGiamPermission::class,
             'role' => \Spatie\Permission\Middleware\RoleMiddleware::class,
             'permission' => \Spatie\Permission\Middleware\PermissionMiddleware::class,
             'role_or_permission' => \Spatie\Permission\Middleware\RoleOrPermissionMiddleware::class,
             'project.api_key' => \App\Http\Middleware\AuthenticateProjectApiKey::class,
             'project.resource' => \App\Http\Middleware\AuthorizeProjectResource::class,
+        ]);
+        $middleware->encryptCookies(except: [
+            'giam_jwt_token',
         ]);
         $middleware->api(prepend: [
             \Illuminate\Cookie\Middleware\EncryptCookies::class,
