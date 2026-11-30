@@ -14,6 +14,33 @@ use Illuminate\Validation\ValidationException;
  */
 class CredentialRegistryService
 {
+    protected static ?bool $hasRegistryTable = null;
+    protected static ?bool $hasUsersTable = null;
+
+    /**
+     * Check if credential_registry table exists (cached in-memory).
+     */
+    protected function hasRegistryTable(): bool
+    {
+        if (static::$hasRegistryTable === null) {
+            static::$hasRegistryTable = Schema::hasTable('credential_registry');
+        }
+
+        return static::$hasRegistryTable;
+    }
+
+    /**
+     * Check if users table exists (cached in-memory).
+     */
+    protected function hasUsersTable(): bool
+    {
+        if (static::$hasUsersTable === null) {
+            static::$hasUsersTable = Schema::hasTable('users');
+        }
+
+        return static::$hasUsersTable;
+    }
+
     /**
      * Normalize an identifier (case-folded and trimmed).
      */
@@ -35,7 +62,7 @@ class CredentialRegistryService
         $normalized = $this->normalize($rawIdentifier);
 
         // 1. Check credential_registry across ALL credential types
-        if (Schema::hasTable('credential_registry')) {
+        if ($this->hasRegistryTable()) {
             $existing = CredentialRegistry::where('identifier_normalized', $normalized)->first();
 
             if ($existing) {
@@ -50,10 +77,10 @@ class CredentialRegistryService
         }
 
         // 2. Check users table across BOTH username and email (safeguard for historical un-backfilled employees)
-        if (Schema::hasTable('users')) {
+        if ($this->hasUsersTable()) {
             $userQuery = User::where(function ($q) use ($normalized) {
-                $q->whereRaw('LOWER(TRIM(username)) = ?', [$normalized])
-                  ->orWhereRaw('LOWER(TRIM(email)) = ?', [$normalized]);
+                $q->where('username', $normalized)
+                  ->orWhere('email', $normalized);
             });
 
             if ($currentPrincipalType === 'employee' && $currentPrincipalId) {
@@ -82,7 +109,7 @@ class CredentialRegistryService
     ): CredentialRegistry {
         $normalized = $this->normalize($rawIdentifier);
 
-        if (! Schema::hasTable('credential_registry')) {
+        if (! $this->hasRegistryTable()) {
             // If registry table does not exist in environment, return dummy instance
             $dummy = new CredentialRegistry();
             $dummy->credential_type = $type;
@@ -152,7 +179,7 @@ class CredentialRegistryService
         string $principalType,
         string $principalId
     ): bool {
-        if (! Schema::hasTable('credential_registry')) {
+        if (! $this->hasRegistryTable()) {
             return false;
         }
 

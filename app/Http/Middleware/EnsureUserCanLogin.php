@@ -19,8 +19,10 @@ class EnsureUserCanLogin
         if ($user) {
             if (! $user->is_active) {
                 Auth::guard('web')->logout();
-                $request->session()->invalidate();
-                $request->session()->regenerateToken();
+                if ($request->hasSession()) {
+                    $request->session()->invalidate();
+                    $request->session()->regenerateToken();
+                }
 
                 return response()->json([
                     'status' => 'error',
@@ -31,8 +33,10 @@ class EnsureUserCanLogin
 
             if (! $user->can_login) {
                 Auth::guard('web')->logout();
-                $request->session()->invalidate();
-                $request->session()->regenerateToken();
+                if ($request->hasSession()) {
+                    $request->session()->invalidate();
+                    $request->session()->regenerateToken();
+                }
 
                 return response()->json([
                     'status' => 'error',
