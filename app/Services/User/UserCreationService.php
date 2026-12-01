@@ -267,9 +267,8 @@ class UserCreationService
     {
         $userType = $data['user_type'] ?? 'staff';
 
-        // Admin creation is restricted strictly to Super Admin
-        if ($userType === 'admin' && ! $this->grantAuthorityService->canManageAdminUser($actor)) {
-            throw new HttpException(403, 'Only Super Admin may create admin users.');
+        if ($userType === 'admin' && ! $this->grantAuthorityService->canManageAdminUser($actor, 'USER_CREATE')) {
+            throw new HttpException(403, 'Permission denied: USER_CREATE and GIAM_ROLE_MANAGE are required to create admin users.');
         }
 
         $rawPassword = $data['password'] ?? null;
@@ -508,9 +507,12 @@ class UserCreationService
         $targetUserType = $data['user_type'] ?? $user->user_type;
         $isManagingAdmin = ($user->user_type === 'admin') || ($targetUserType === 'admin');
 
-        // Admin management / conversion is strictly restricted to Super Admin
-        if ($isManagingAdmin && ! $this->grantAuthorityService->canManageAdminUser($actor)) {
-            throw new HttpException(403, 'Only Super Admin may create or update admin users.');
+        if ($isManagingAdmin && ! $this->grantAuthorityService->canManageAdminUser($actor, 'USER_UPDATE')) {
+            throw new HttpException(403, 'Permission denied: USER_UPDATE and GIAM_ROLE_MANAGE are required to update admin users.');
+        }
+
+        if ($actor) {
+            $this->grantAuthorityService->validateTargetUserAuthority($actor, $user);
         }
 
         return DB::transaction(function () use ($user, $data, $actor, $targetUserType) {
@@ -742,6 +744,12 @@ class UserCreationService
             }
             if (array_key_exists('can_login', $data)) {
                 $user->can_login = (bool) $data['can_login'];
+            }
+            if ($actor) {
+                $this->grantAuthorityService->validateTargetUserAuthority($actor, $user);
+            }
+            if (! $user->is_active || ! $user->can_login) {
+                $this->grantAuthorityService->validateUserDeactivationLockout($user);
             }
             $user->save();
 

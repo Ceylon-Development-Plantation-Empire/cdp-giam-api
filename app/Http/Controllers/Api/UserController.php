@@ -65,10 +65,10 @@ class UserController extends Controller
      */
     public function store(StoreUserRequest $request): JsonResponse
     {
-        if ($request->input('user_type') === 'admin' && ! $this->grantAuthorityService->canManageAdminUser($request->user())) {
+        if ($request->input('user_type') === 'admin' && ! $this->grantAuthorityService->canManageAdminUser($request->user(), 'USER_CREATE')) {
             return response()->json([
                 'status' => 'error',
-                'message' => 'Only Super Admin may create admin users.',
+                'message' => 'Permission denied: USER_CREATE and GIAM_ROLE_MANAGE are required to create admin users.',
             ], 403);
         }
 
@@ -115,9 +115,10 @@ class UserController extends Controller
         $targetUserType = $request->input('user_type') ?? $user->user_type;
         $isManagingAdmin = ($user->user_type === 'admin') || ($targetUserType === 'admin');
 
-        if ($isManagingAdmin && ! $this->grantAuthorityService->canManageAdminUser($request->user())) {
-            abort(403, 'Only Super Admin may create or update admin users.');
+        if ($isManagingAdmin && ! $this->grantAuthorityService->canManageAdminUser($request->user(), 'USER_UPDATE')) {
+            abort(403, 'Permission denied: USER_UPDATE and GIAM_ROLE_MANAGE are required to update admin users.');
         }
+        $this->grantAuthorityService->validateTargetUserAuthority($request->user(), $user);
 
         $updated = $this->userCreationService->updateUser(
             $user,
@@ -134,9 +135,11 @@ class UserController extends Controller
     public function destroy(Request $request, int|string $id): JsonResponse
     {
         $user = $this->findUser($id);
-        if ($user->user_type === 'admin' && ! $this->grantAuthorityService->canManageAdminUser($request->user())) {
-            abort(403, 'Only Super Admin may deactivate admin users.');
+        if ($user->user_type === 'admin' && ! $this->grantAuthorityService->canManageAdminUser($request->user(), 'USER_DEACTIVATE')) {
+            abort(403, 'Permission denied: USER_DEACTIVATE and GIAM_ROLE_MANAGE are required to deactivate admin users.');
         }
+        $this->grantAuthorityService->validateTargetUserAuthority($request->user(), $user);
+        $this->grantAuthorityService->validateUserDeactivationLockout($user);
 
         $beforeData = $user->toArray();
 
@@ -202,9 +205,10 @@ class UserController extends Controller
     public function updateStatus(UpdateUserStatusRequest $request, int|string $id): UserResource
     {
         $user = $this->findUser($id);
-        if ($user->user_type === 'admin' && ! $this->grantAuthorityService->canManageAdminUser($request->user())) {
-            abort(403, 'Only Super Admin may update admin user status.');
+        if ($user->user_type === 'admin' && ! $this->grantAuthorityService->canManageAdminUser($request->user(), 'USER_DEACTIVATE')) {
+            abort(403, 'Permission denied: USER_DEACTIVATE and GIAM_ROLE_MANAGE are required to update admin user status.');
         }
+        $this->grantAuthorityService->validateTargetUserAuthority($request->user(), $user);
 
         $updated = $this->userCreationService->updateUserStatus(
             $user,
@@ -221,9 +225,10 @@ class UserController extends Controller
     public function resendCredentials(Request $request, int|string $id): JsonResponse
     {
         $user = $this->findUser($id);
-        if ($user->user_type === 'admin' && ! $this->grantAuthorityService->canManageAdminUser($request->user())) {
-            abort(403, 'Only Super Admin may resend credentials for admin users.');
+        if ($user->user_type === 'admin' && ! $this->grantAuthorityService->canManageAdminUser($request->user(), 'USER_UPDATE')) {
+            abort(403, 'Permission denied: USER_UPDATE and GIAM_ROLE_MANAGE are required to resend credentials for admin users.');
         }
+        $this->grantAuthorityService->validateTargetUserAuthority($request->user(), $user);
 
         $result = $this->userCreationService->resendCredentials($user, $request->user());
 
@@ -241,9 +246,10 @@ class UserController extends Controller
                 ? $query->where('id', (int) $id)->firstOrFail()
                 : $query->where('username', (string) $id)->firstOrFail();
 
-            if ($user->user_type === 'admin' && ! $this->grantAuthorityService->canManageAdminUser($request->user())) {
-                abort(403, 'Only Super Admin may restore admin users.');
+            if ($user->user_type === 'admin' && ! $this->grantAuthorityService->canManageAdminUser($request->user(), 'USER_DEACTIVATE')) {
+                abort(403, 'Permission denied: USER_DEACTIVATE and GIAM_ROLE_MANAGE are required to restore admin users.');
             }
+            $this->grantAuthorityService->validateTargetUserAuthority($request->user(), $user);
 
             if (! $user->trashed()) {
                 return response()->json([

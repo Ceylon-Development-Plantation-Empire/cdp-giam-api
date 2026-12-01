@@ -10,39 +10,29 @@ use Symfony\Component\HttpKernel\Exception\HttpException;
 /**
  * Centralized service governing GIAM Internal RBAC permission grantability,
  * role assignment privilege escalation boundaries, and administrative self-lockout prevention.
+ *
+ * All authorization and anti-escalation rules are strictly permission-based (never role-name based).
  */
 class PermissionGrantAuthorityService
 {
-    /**
-     * BOOTSTRAP ROOT IDENTITY: Narrow system invariant for bootstrap root administrative authority.
-     * Used exclusively to protect root role assignment and grant full-catalog bootstrap authority.
-     * NOT to be used for normal business authorization.
-     */
-    public const BOOTSTRAP_ROOT_ROLE_NAME = 'Super Admin';
+    public const CRITICAL_ADMIN_PERMISSIONS = ['GIAM_ROLE_MANAGE', 'GIAM_ROLE_VIEW'];
 
     /**
-     * Check if an actor holds the bootstrap root identity.
+     * Check if an actor has authority to manage admin users (create, update, deactivate, or convert).
+     * Requires both the specific user-management permission and GIAM_ROLE_MANAGE.
      */
-    public function isRootActor(?User $actor): bool
+    public function canManageAdminUser(?User $actor, string $requiredUserPermission = 'USER_CREATE'): bool
     {
         if (! $actor) {
             return false;
         }
 
-        return $actor->hasRole(self::BOOTSTRAP_ROOT_ROLE_NAME);
+        return $actor->checkPermissionTo($requiredUserPermission, 'web')
+            && $actor->checkPermissionTo('GIAM_ROLE_MANAGE', 'web');
     }
 
     /**
-     * Check if an actor has authority to manage admin users (create, update, or convert).
-     * Strictly restricted to the bootstrap root identity (Super Admin).
-     */
-    public function canManageAdminUser(?User $actor): bool
-    {
-        return $this->isRootActor($actor);
-    }
-
-    /**
-     * Get all unique effective permission names held by the actor across all assigned roles.
+     * Get all unique effective permission names held by the actor across all assigned roles and direct grants.
      *
      * @param User $actor
      * @return Collection<int, string>
@@ -61,16 +51,12 @@ class PermissionGrantAuthorityService
             return false;
         }
 
-        if ($this->isRootActor($actor)) {
-            return true;
-        }
-
         return $this->getEffectivePermissions($actor)->contains($permissionName);
     }
 
     /**
      * Determine if an actor has grant authority for a set of permissions.
-     * For a non-root actor: requested_permissions ⊆ actor_effective_permissions.
+     * Enforces: requested_permissions ⊆ actor_effective_permissions.
      *
      * @param User|null $actor
      * @param array<int, string> $requestedPermissionNames
@@ -82,14 +68,9 @@ class PermissionGrantAuthorityService
             return false;
         }
 
-        if ($this->isRootActor($actor)) {
-            return true;
-        }
-
         $effective = $this->getEffectivePermissions($actor)->toArray();
-        $unheld = array_diff($requestedPermissionNames, $effective);
 
-        return empty($unheld);
+        return empty(array_diff($requestedPermissionNames, $effective));
     }
 
     /**
@@ -106,10 +87,6 @@ class PermissionGrantAuthorityService
             throw new HttpException(401, 'Unauthenticated.');
         }
 
-        if ($this->isRootActor($actor)) {
-            return;
-        }
-
         $effective = $this->getEffectivePermissions($actor)->toArray();
         $unheld = array_diff($requestedPermissionNames, $effective);
 
@@ -123,6 +100,7 @@ class PermissionGrantAuthorityService
 
     /**
      * Determine if an actor is authorized to assign a collection of canonical Role models.
+     * Pure subset rule: every permission in every target role must be held by the actor.
      *
      * @param User|null $actor
      * @param Collection<int, Role> $targetRoles
@@ -134,17 +112,9 @@ class PermissionGrantAuthorityService
             return false;
         }
 
-        if ($this->isRootActor($actor)) {
-            return true;
-        }
-
         $effective = $this->getEffectivePermissions($actor)->toArray();
 
         foreach ($targetRoles as $role) {
-            if ($role->name === self::BOOTSTRAP_ROOT_ROLE_NAME) {
-                return false;
-            }
-
             if (! $role->relationLoaded('permissions')) {
                 $role->load('permissions');
             }
@@ -160,9 +130,7 @@ class PermissionGrantAuthorityService
 
     /**
      * Validate role assignment to prevent privilege escalation.
-     * For non-root actors:
-     * 1. Cannot assign BOOTSTRAP_ROOT_ROLE_NAME.
-     * 2. For every target role, role_permissions ⊆ actor_effective_permissions.
+     * Enforces: for every target role, role_permissions ⊆ actor_effective_permissions.
      *
      * @param User|null $actor
      * @param Collection<int, Role> $targetRoles
@@ -175,21 +143,9 @@ class PermissionGrantAuthorityService
             throw new HttpException(401, 'Unauthenticated.');
         }
 
-        if ($this->isRootActor($actor)) {
-            return;
-        }
-
         $effective = $this->getEffectivePermissions($actor)->toArray();
 
         foreach ($targetRoles as $role) {
-            if ($role->name === self::BOOTSTRAP_ROOT_ROLE_NAME) {
-                throw new HttpException(
-                    403,
-                    'Privilege escalation rejected: only Super Admin can grant the Super Admin role.'
-                );
-            }
-
-            // Ensure permissions relation is loaded
             if (! $role->relationLoaded('permissions')) {
                 $role->load('permissions');
             }
@@ -207,10 +163,38 @@ class PermissionGrantAuthorityService
     }
 
     /**
-     * Prevent self-lockout when modifying permissions of an existing role.
-     * If the actor is assigned to the role being edited and currently possesses GIAM_ROLE_MANAGE,
-     * the resulting effective permissions (combining other assigned roles + new role permissions)
-     * must still contain GIAM_ROLE_MANAGE.
+     * Prevent an actor from editing, deactivating, resetting, or restoring a target user
+     * who holds permissions that the actor does not possess.
+     *
+     * @throws HttpException
+     */
+    public function validateTargetUserAuthority(?User $actor, User $targetUser): void
+    {
+        if (! $actor) {
+            throw new HttpException(401, 'Unauthenticated.');
+        }
+
+        if ($actor->id === $targetUser->id) {
+            return;
+        }
+
+        $actorPerms = $this->getEffectivePermissions($actor)->toArray();
+        $targetPerms = $this->getEffectivePermissions($targetUser)->toArray();
+        $unheld = array_diff($targetPerms, $actorPerms);
+
+        if (! empty($unheld)) {
+            throw new HttpException(
+                403,
+                'Privilege escalation rejected: target user holds permissions beyond your authority: ' . implode(', ', $unheld)
+            );
+        }
+    }
+
+    /**
+     * Prevent self-lockout and global lockout when modifying permissions of an existing role.
+     * Blocks removing GIAM_ROLE_MANAGE or GIAM_ROLE_VIEW if:
+     * 1. It removes the actor's own GIAM_ROLE_MANAGE capability, OR
+     * 2. It would leave NO active, non-deleted user in the system with that permission.
      *
      * @param User $actor
      * @param Role $targetRole
@@ -219,31 +203,50 @@ class PermissionGrantAuthorityService
      */
     public function validatePermissionSelfLockout(User $actor, Role $targetRole, array $newPermissionNames): void
     {
-        if (! $actor->hasRole($targetRole->name)) {
-            return;
+        if ($actor->hasRole($targetRole->name) && $actor->checkPermissionTo('GIAM_ROLE_MANAGE', 'web')) {
+            $otherRoles = $actor->roles()->where('id', '!=', $targetRole->id)->with('permissions')->get();
+            $otherPerms = $otherRoles->flatMap(fn ($r) => $r->permissions->pluck('name'))->unique();
+            $directPerms = $actor->getDirectPermissions()->pluck('name');
+
+            $resultingPerms = $otherPerms->merge($directPerms)->merge($newPermissionNames)->unique();
+
+            if (! $resultingPerms->contains('GIAM_ROLE_MANAGE')) {
+                throw new HttpException(
+                    403,
+                    'Self-lockout rejected: this modification would remove your own GIAM_ROLE_MANAGE capability.'
+                );
+            }
         }
 
-        if (! $actor->hasPermissionTo('GIAM_ROLE_MANAGE', 'web')) {
-            return;
+        if (! $targetRole->relationLoaded('permissions')) {
+            $targetRole->load('permissions');
         }
+        $currentRolePerms = $targetRole->permissions->pluck('name')->toArray();
 
-        $otherRoles = $actor->roles()->where('id', '!=', $targetRole->id)->with('permissions')->get();
-        $otherPerms = $otherRoles->flatMap(fn ($r) => $r->permissions->pluck('name'))->unique();
+        foreach (self::CRITICAL_ADMIN_PERMISSIONS as $criticalPerm) {
+            if (in_array($criticalPerm, $currentRolePerms, true) && ! in_array($criticalPerm, $newPermissionNames, true)) {
+                $hasOtherActiveHolder = User::query()
+                    ->where('is_active', true)
+                    ->where(function ($q) use ($targetRole, $criticalPerm) {
+                        $q->whereHas('roles', function ($rq) use ($targetRole, $criticalPerm) {
+                            $rq->where('roles.id', '!=', $targetRole->id)
+                                ->whereHas('permissions', fn ($pq) => $pq->where('name', $criticalPerm));
+                        })->orWhereHas('permissions', fn ($pq) => $pq->where('name', $criticalPerm));
+                    })
+                    ->exists();
 
-        $resultingPerms = $otherPerms->merge($newPermissionNames)->unique();
-
-        if (! $resultingPerms->contains('GIAM_ROLE_MANAGE')) {
-            throw new HttpException(
-                403,
-                'Self-lockout rejected: this modification would remove your own GIAM_ROLE_MANAGE capability.'
-            );
+                if (! $hasOtherActiveHolder) {
+                    throw new HttpException(
+                        409,
+                        "Lock-out rejected: removing {$criticalPerm} from [{$targetRole->name}] would leave no active user with {$criticalPerm}."
+                    );
+                }
+            }
         }
     }
 
     /**
-     * Prevent self-lockout when an actor updates their own assigned user roles (PUT /users/{id}).
-     * If the actor currently possesses GIAM_ROLE_MANAGE, the newly assigned roles must retain
-     * GIAM_ROLE_MANAGE across their combined permissions.
+     * Prevent self-lockout and global lockout when updating a user's roles (PUT /users/{id}).
      *
      * @param User $actor
      * @param User|null $targetUser
@@ -252,11 +255,7 @@ class PermissionGrantAuthorityService
      */
     public function validateUserRoleSelfLockout(User $actor, ?User $targetUser, Collection $newRoles): void
     {
-        if (! $targetUser || $actor->id !== $targetUser->id) {
-            return;
-        }
-
-        if (! $actor->hasPermissionTo('GIAM_ROLE_MANAGE', 'web')) {
+        if (! $targetUser) {
             return;
         }
 
@@ -266,13 +265,56 @@ class PermissionGrantAuthorityService
             }
         }
 
-        $resultingPerms = $newRoles->flatMap(fn ($r) => $r->permissions->pluck('name'))->unique();
+        $directPerms = $targetUser->getDirectPermissions()->pluck('name');
+        $resultingPerms = $newRoles->flatMap(fn ($r) => $r->permissions->pluck('name'))->merge($directPerms)->unique();
 
-        if (! $resultingPerms->contains('GIAM_ROLE_MANAGE')) {
-            throw new HttpException(
-                403,
-                'Self-lockout rejected: you cannot remove your own GIAM_ROLE_MANAGE capability.'
-            );
+        if ($actor->id === $targetUser->id && $actor->checkPermissionTo('GIAM_ROLE_MANAGE', 'web')) {
+            if (! $resultingPerms->contains('GIAM_ROLE_MANAGE')) {
+                throw new HttpException(
+                    403,
+                    'Self-lockout rejected: you cannot remove your own GIAM_ROLE_MANAGE capability.'
+                );
+            }
         }
+
+        foreach (self::CRITICAL_ADMIN_PERMISSIONS as $criticalPerm) {
+            if ($targetUser->checkPermissionTo($criticalPerm, 'web') && ! $resultingPerms->contains($criticalPerm)) {
+                if (! $this->hasAnotherActivePermissionHolder($targetUser->id, $criticalPerm)) {
+                    throw new HttpException(
+                        409,
+                        "Lock-out rejected: removing {$criticalPerm} from user [{$targetUser->username}] would leave no active user with {$criticalPerm}."
+                    );
+                }
+            }
+        }
+    }
+
+    /**
+     * Prevent deactivating or deleting the last active user holding GIAM_ROLE_MANAGE or GIAM_ROLE_VIEW.
+     *
+     * @throws HttpException
+     */
+    public function validateUserDeactivationLockout(User $targetUser): void
+    {
+        foreach (self::CRITICAL_ADMIN_PERMISSIONS as $criticalPerm) {
+            if ($targetUser->checkPermissionTo($criticalPerm, 'web') && ! $this->hasAnotherActivePermissionHolder($targetUser->id, $criticalPerm)) {
+                throw new HttpException(
+                    409,
+                    "Lock-out rejected: deactivating user [{$targetUser->username}] would leave no active user with {$criticalPerm}."
+                );
+            }
+        }
+    }
+
+    protected function hasAnotherActivePermissionHolder(int $excludedUserId, string $permissionName): bool
+    {
+        return User::query()
+            ->where('id', '!=', $excludedUserId)
+            ->where('is_active', true)
+            ->where(function ($q) use ($permissionName) {
+                $q->whereHas('roles.permissions', fn ($pq) => $pq->where('name', $permissionName))
+                    ->orWhereHas('permissions', fn ($pq) => $pq->where('name', $permissionName));
+            })
+            ->exists();
     }
 }

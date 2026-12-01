@@ -29,22 +29,19 @@ class GiamRbacController extends Controller
     public function hierarchy(Request $request): JsonResponse
     {
         $actor = $request->user();
-        $isRoot = $this->grantAuthorityService->isRootActor($actor);
-        $effectivePerms = $isRoot
-            ? []
-            : array_flip($this->grantAuthorityService->getEffectivePermissions($actor)->all());
+        $effectivePerms = array_flip($this->grantAuthorityService->getEffectivePermissions($actor)->all());
 
         $modules = GiamModule::with(['permissionGroups.permissions'])
             ->orderBy('order_index')
             ->get();
 
-        $data = $modules->map(function ($mod) use ($isRoot, $effectivePerms) {
+        $data = $modules->map(function ($mod) use ($effectivePerms) {
             $modData = $mod->toArray();
             if (isset($modData['permission_groups'])) {
                 foreach ($modData['permission_groups'] as &$group) {
                     if (isset($group['permissions'])) {
                         foreach ($group['permissions'] as &$perm) {
-                            $perm['is_grantable'] = $isRoot || isset($effectivePerms[$perm['name']]);
+                            $perm['is_grantable'] = isset($effectivePerms[$perm['name']]);
                         }
                     }
                 }
@@ -64,10 +61,7 @@ class GiamRbacController extends Controller
     public function roles(Request $request): JsonResponse
     {
         $actor = $request->user();
-        $isRoot = $this->grantAuthorityService->isRootActor($actor);
-        $effectivePerms = $isRoot
-            ? []
-            : array_flip($this->grantAuthorityService->getEffectivePermissions($actor)->all());
+        $effectivePerms = array_flip($this->grantAuthorityService->getEffectivePermissions($actor)->all());
 
         $roles = Role::where('guard_name', 'web')
             ->with(['permissions.permissionGroup.module'])
@@ -79,7 +73,7 @@ class GiamRbacController extends Controller
             ->groupBy('role_id')
             ->pluck('aggregate', 'role_id');
 
-        $data = $roles->map(function ($role) use ($isRoot, $effectivePerms, $roleCounts) {
+        $data = $roles->map(function ($role) use ($effectivePerms, $roleCounts) {
             $permissions = $role->permissions;
 
             // Group permissions by module and permission group
@@ -126,14 +120,11 @@ class GiamRbacController extends Controller
             }, $modulesMap));
 
             $permNames = $permissions->pluck('name')->toArray();
-            $isGrantable = $isRoot;
-            if (! $isGrantable && $role->name !== 'Super Admin') {
-                $isGrantable = true;
-                foreach ($permNames as $pName) {
-                    if (! isset($effectivePerms[$pName])) {
-                        $isGrantable = false;
-                        break;
-                    }
+            $isGrantable = true;
+            foreach ($permNames as $pName) {
+                if (! isset($effectivePerms[$pName])) {
+                    $isGrantable = false;
+                    break;
                 }
             }
 
@@ -356,15 +347,8 @@ class GiamRbacController extends Controller
         // Validate that the actor has grant authority for requested permissions
         $this->grantAuthorityService->validatePermissionGrant($request->user(), $requestedNames);
 
-        // Prevent self-lockout if editing an assigned role
+        // Prevent self-lockout and global active-holder lockout for GIAM_ROLE_MANAGE / GIAM_ROLE_VIEW
         $this->grantAuthorityService->validatePermissionSelfLockout($request->user(), $role, $requestedNames);
-
-        // If role is Super Admin, ensure it retains essential administration capability
-        if ($role->name === 'Super Admin') {
-            if (! in_array('GIAM_ROLE_MANAGE', $requestedNames, true) || ! in_array('GIAM_ROLE_VIEW', $requestedNames, true)) {
-                throw new HttpException(409, 'Super Admin must retain complete GIAM administrative access.');
-            }
-        }
 
         // Validate all permission names exist in GIAM permissions
         $validPermissions = Permission::where('guard_name', 'web')

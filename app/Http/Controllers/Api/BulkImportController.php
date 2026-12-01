@@ -43,7 +43,7 @@ class BulkImportController extends Controller
     {
         $user = $request->user();
         $query = \App\Models\ImportJob::orderBy('id', 'desc');
-        if ($user && ! $user->hasRole('Super Admin')) {
+        if ($user && ! $user->checkPermissionTo('AUDIT_VIEW', 'web')) {
             $query->where('user_id', $user->id);
         }
         $jobs = $query->take(20)->get();

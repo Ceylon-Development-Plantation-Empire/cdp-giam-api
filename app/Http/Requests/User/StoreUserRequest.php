@@ -93,8 +93,8 @@ class StoreUserRequest extends FormRequest
             }
         }
 
-        if ($this->input('user_type') === 'admin' && ! $grantAuthorityService->canManageAdminUser($actor)) {
-            throw new \Symfony\Component\HttpKernel\Exception\HttpException(403, 'Only Super Admin may create admin users.');
+        if ($this->input('user_type') === 'admin' && ! $grantAuthorityService->canManageAdminUser($actor, 'USER_CREATE')) {
+            throw new \Symfony\Component\HttpKernel\Exception\HttpException(403, 'Permission denied: USER_CREATE and GIAM_ROLE_MANAGE are required to create admin users.');
         }
 
         $validator->after(function ($validator) {
