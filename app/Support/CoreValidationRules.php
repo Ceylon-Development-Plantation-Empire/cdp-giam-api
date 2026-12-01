@@ -18,7 +18,16 @@ use App\Services\User\SriLankaPhoneNormalizer;
  */
 class CoreValidationRules
 {
-    public const EMPLOYEE_TYPES = ['permanent', 'contract', 'probation', 'intern', 'part_time'];
+    public const EMPLOYEE_TYPES = [
+        'permanent',
+        'non_permanent',
+        'full_time',
+        'part_time',
+        'intern',
+        'contract',
+        'probation',
+        'solo',
+    ];
 
     public const ID_TYPES = ['nic', 'passport', 'driving_license'];
 
