@@ -1,15 +1,12 @@
 <?php
 
-$envOrigins = env('CORS_ALLOWED_ORIGINS');
-// Local front-end origins are a development convenience only: production must list its origins
-$origins = $envOrigins !== null && $envOrigins !== ''
-    ? array_values(array_filter(array_map('trim', explode(',', $envOrigins)), fn ($o) => ! empty($o) && $o !== '*'))
-    : (env('APP_ENV') === 'production' ? [] : [
-        'http://localhost:3000',
-        'http://127.0.0.1:3000',
-        'http://localhost:3001',
-        'http://127.0.0.1:3001',
-    ]);
+// Allowed front-end origins come only from .env (comma-separated), in every environment.
+// Example: CORS_ALLOWED_ORIGINS=http://localhost:3000,http://localhost:3001
+// Unset = no cross-origin browser access. Wildcard '*' is always dropped.
+$origins = array_values(array_filter(
+    array_map('trim', explode(',', (string) env('CORS_ALLOWED_ORIGINS', ''))),
+    fn ($o) => $o !== '' && $o !== '*'
+));
 
 return [
 

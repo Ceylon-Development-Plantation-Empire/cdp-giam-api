@@ -330,7 +330,7 @@ class ProjectOnboardingService
     /**
      * Onboard or update a single approved downstream project and its integration.
      *
-     * @param string $code Canonical project code (e.g. credix, stockly, centrix)
+     * @param string $code Canonical project code (e.g. centrix)
      * @param bool $strict When true, throws RuntimeException if declared required credentials are missing.
      *                     When false (used by ProjectRegistrySeeder), registers the project and leaves
      *                     unconfigured integrations inactive without throwing.
@@ -370,13 +370,19 @@ class ProjectOnboardingService
         $clientId = $this->resolveClientId($integ);
         $clientSecret = $this->resolveClientSecret($integ);
 
-        // Check required environment-backed credentials
-        $hasRequiredCredentials = $this->checkRequiredCredentials($integ, $clientId, $clientSecret);
+        // Check required environment-backed credentials and settings (URLs)
+        $resolved = [
+            'client_id' => $clientId,
+            'client_secret' => $clientSecret,
+            'base_url' => $baseUrl,
+            'api_url' => $apiUrl,
+        ];
+        $hasRequiredCredentials = $this->checkRequiredCredentials($integ, $resolved);
 
         if (! $hasRequiredCredentials) {
             if ($strict) {
                 // In strict mode (CLI explicit onboarding or strict activation), throw missing key exception
-                $this->validateRequiredCredentials($integ, $clientId, $clientSecret);
+                $this->validateRequiredCredentials($integ, $resolved);
             }
         }
 
@@ -455,20 +461,10 @@ class ProjectOnboardingService
     /**
      * Check if all declared required credentials are present.
      */
-    protected function checkRequiredCredentials(array $integ, ?string $clientId, ?string $clientSecret): bool
+    protected function checkRequiredCredentials(array $integ, array $resolved): bool
     {
-        $required = $integ['required_credentials'] ?? [];
-
-        if (empty($required) || ! is_array($required)) {
-            return true;
-        }
-
-        foreach ($required as $field => $credentialIdentifier) {
-            $value = match ($field) {
-                'client_id' => $clientId,
-                'client_secret' => $clientSecret,
-                default => null,
-            };
+        foreach ($this->requiredKeys($integ) as [$field]) {
+            $value = $resolved[$field] ?? null;
 
             if (empty($value) || trim((string) $value) === '') {
                 return false;
@@ -479,16 +475,34 @@ class ProjectOnboardingService
     }
 
     /**
+     * Required fields of an integration, as [field, env key, kind] rows.
+     * Credentials come first so a missing secret is reported before a missing URL.
+     */
+    protected function requiredKeys(array $integ): array
+    {
+        $rows = [];
+
+        foreach (['required_credentials' => 'credential', 'required_settings' => 'setting'] as $key => $kind) {
+            $required = $integ[$key] ?? [];
+            if (! is_array($required)) {
+                continue;
+            }
+            foreach ($required as $field => $envKey) {
+                $rows[] = [$field, $envKey, $kind];
+            }
+        }
+
+        return $rows;
+    }
+
+    /**
      * Resolve the base URL for the project.
      */
     protected function resolveBaseUrl(array $definition): string
     {
         if (! empty($definition['base_url_config_key'])) {
             $configured = config($definition['base_url_config_key']);
-            if (! empty($configured)) {
-                return rtrim((string) $configured, '/');
-            }
-            return (string) ($definition['base_url_fallback'] ?? '');
+            return ! empty($configured) ? rtrim((string) $configured, '/') : '';
         }
 
         return (string) ($definition['base_url'] ?? '');
@@ -501,10 +515,7 @@ class ProjectOnboardingService
     {
         if (! empty($integ['api_url_config_key'])) {
             $configured = config($integ['api_url_config_key']);
-            if (! empty($configured)) {
-                return (string) $configured;
-            }
-            return (string) ($integ['api_base_url_fallback'] ?? '');
+            return ! empty($configured) ? (string) $configured : '';
         }
 
         return (string) ($integ['api_base_url'] ?? '');
@@ -564,23 +575,13 @@ class ProjectOnboardingService
      *
      * SECURITY NOTE: Never logs or prints resolved credential values; only identifies missing key names.
      */
-    protected function validateRequiredCredentials(array $integ, ?string $clientId, ?string $clientSecret): void
+    protected function validateRequiredCredentials(array $integ, array $resolved): void
     {
-        $required = $integ['required_credentials'] ?? [];
-
-        if (empty($required) || ! is_array($required)) {
-            return;
-        }
-
-        foreach ($required as $field => $credentialIdentifier) {
-            $value = match ($field) {
-                'client_id' => $clientId,
-                'client_secret' => $clientSecret,
-                default => null,
-            };
+        foreach ($this->requiredKeys($integ) as [$field, $envKey, $kind]) {
+            $value = $resolved[$field] ?? null;
 
             if (empty($value) || trim((string) $value) === '') {
-                throw new RuntimeException("Missing required integration credential: [{$credentialIdentifier}]");
+                throw new RuntimeException("Missing required integration {$kind}: [{$envKey}]");
             }
         }
     }
