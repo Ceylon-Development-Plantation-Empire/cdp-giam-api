@@ -193,8 +193,8 @@ class AuthController extends Controller
         // Propagate updated bcrypt verifier to downstream projects
         $this->projectionService->syncCredentialChange($user, $newHash);
 
-        // Revoke all existing JWTs for this user across all sessions
-        \App\Services\Auth\SimpleJwtService::revokeAllForUser($user->id);
+        // Sign the user out everywhere (JWTs, web sessions, remember-me)
+        app(\App\Services\Auth\SessionRevocationService::class)->revokeAll($user, 'PASSWORD_CHANGED');
 
         return response()->json([
             'status' => 'success',
@@ -278,9 +278,7 @@ class AuthController extends Controller
         // Return only ACTIVE assigned projects for the authenticated user
         $accesses = UserProjectAccess::with([
             'project.integration',
-            'project.modules',
             'roles',
-            'permissions',
         ])
             ->where('user_id', $user->id)
             ->where('status', 'ACTIVE')
@@ -302,21 +300,6 @@ class AuthController extends Controller
                 'is_active' => (bool) $r->is_active,
             ])->values()->toArray();
 
-            // Downstream project modules (for reference)
-            $modules = $project->modules->map(fn ($m) => [
-                'id' => $m->id,
-                'code' => $m->code,
-                'name' => $m->name,
-                'description' => $m->description,
-            ])->values()->toArray();
-
-            // Directly assigned permissions (fine-grained overrides)
-            $directPerms = $access->permissions->map(fn ($p) => [
-                'id' => $p->id,
-                'name' => $p->name,
-                'code' => $p->code,
-                'is_granted' => (bool) ($p->pivot->is_granted ?? true),
-            ])->values()->toArray();
 
             return [
                 'id' => $project->id,
@@ -328,14 +311,8 @@ class AuthController extends Controller
                 'launch_url' => $launchUrl,
                 'sso_enabled' => (bool) ($integration?->sso_enabled ?? false),
                 'roles' => $assignedRoles,
-                'modules' => $modules,
-                'permission_groups' => [], // Do not fabricate local role-to-permission mapping from catalog
-                'permissions' => $directPerms,
                 'assigned_roles_count' => count($assignedRoles),
-                'direct_permission_overrides_count' => count($directPerms),
-                'modules_count' => count($modules),
                 'roles_count' => count($assignedRoles),
-                'permissions_count' => count($directPerms),
             ];
         });
 

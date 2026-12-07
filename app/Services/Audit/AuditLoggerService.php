@@ -34,6 +34,16 @@ class AuditLoggerService
     ];
 
     /**
+     * Exact keys that match a sensitive pattern but hold only non-secret configuration flags,
+     * so their changes stay visible in the audit trail.
+     *
+     * @var list<string>
+     */
+    protected static array $nonSensitiveFlagKeys = [
+        'allow_giam_passwords',
+    ];
+
+    /**
      * Record an audit log entry with automatic metadata enrichment and sensitive data masking.
      *
      * @param string $action
@@ -101,6 +111,11 @@ class AuditLoggerService
         foreach ($data as $key => $value) {
             $lowerKey = strtolower((string) $key);
             $isSensitive = false;
+
+            if (in_array($lowerKey, self::$nonSensitiveFlagKeys, true) && is_bool($value)) {
+                $sanitized[$key] = $value;
+                continue;
+            }
 
             foreach (self::$sensitiveKeys as $sensitive) {
                 if (str_contains($lowerKey, $sensitive)) {

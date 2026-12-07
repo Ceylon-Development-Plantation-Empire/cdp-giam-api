@@ -2,6 +2,7 @@
 
 namespace App\Services\Rbac;
 
+use App\Exceptions\PrivilegeEscalationException;
 use App\Models\Role;
 use App\Models\User;
 use Illuminate\Support\Collection;
@@ -91,9 +92,11 @@ class PermissionGrantAuthorityService
         $unheld = array_diff($requestedPermissionNames, $effective);
 
         if (! empty($unheld)) {
-            throw new HttpException(
-                403,
-                'Privilege escalation rejected: you cannot grant permissions beyond your own authority: ' . implode(', ', $unheld)
+            throw new PrivilegeEscalationException(
+                'Privilege escalation rejected: you cannot grant permissions beyond your own authority: ' . implode(', ', $unheld),
+                rule: 'GRANT_UNHELD_PERMISSIONS',
+                actorId: $actor->id,
+                unheldPermissions: array_values($unheld),
             );
         }
     }
@@ -154,9 +157,13 @@ class PermissionGrantAuthorityService
             $unheld = array_diff($rolePerms, $effective);
 
             if (! empty($unheld)) {
-                throw new HttpException(
-                    403,
-                    "Privilege escalation rejected: target role [{$role->name}] contains permissions beyond your authority: " . implode(', ', $unheld)
+                throw new PrivilegeEscalationException(
+                    "Privilege escalation rejected: target role [{$role->name}] contains permissions beyond your authority: " . implode(', ', $unheld),
+                    rule: 'ASSIGN_STRONGER_ROLE',
+                    actorId: $actor->id,
+                    targetUserId: $targetUser?->id,
+                    targetRole: $role->name,
+                    unheldPermissions: array_values($unheld),
                 );
             }
         }
@@ -183,11 +190,58 @@ class PermissionGrantAuthorityService
         $unheld = array_diff($targetPerms, $actorPerms);
 
         if (! empty($unheld)) {
-            throw new HttpException(
-                403,
-                'Privilege escalation rejected: target user holds permissions beyond your authority: ' . implode(', ', $unheld)
+            throw new PrivilegeEscalationException(
+                // The caller is not told which permissions the account holds; the audit row keeps the list
+                'Permission denied: this account holds permissions beyond your authority.',
+                rule: 'CHANGE_STRONGER_USER',
+                actorId: $actor->id,
+                targetUserId: $targetUser->id,
+                unheldPermissions: array_values($unheld),
             );
         }
+    }
+
+    /**
+     * The one rule for "may $actor change $target's account?", shared by the user page,
+     * the employee page and the bulk import.
+     * Admin accounts (or accounts being made admin) also need GIAM_ROLE_MANAGE,
+     * and nobody may change a user who holds permissions they do not hold.
+     *
+     * @throws HttpException
+     */
+    public function authorizeUserChange(?User $actor, User $target, string $permission, bool $makingAdmin = false): void
+    {
+        if (($makingAdmin || $target->user_type === 'admin') && ! $this->canManageAdminUser($actor, $permission)) {
+            throw new PrivilegeEscalationException(
+                "Permission denied: {$permission} and GIAM_ROLE_MANAGE are required to manage admin users.",
+                rule: 'MANAGE_ADMIN_WITHOUT_ROLE_MANAGE',
+                actorId: $actor?->id,
+                targetUserId: $target->exists ? $target->id : null,
+            );
+        }
+
+        $this->validateTargetUserAuthority($actor, $target);
+    }
+
+    /**
+     * Non-throwing version of the authorizeUserChange() rules, for screens deciding whether to
+     * show Edit / Deactivate / password actions on a user (each action still needs its own permission).
+     * True when the actor is the target, or the target is not stronger than the actor and,
+     * for admin accounts, the actor also holds GIAM_ROLE_MANAGE.
+     */
+    public function canChangeUser(?User $actor, User $target): bool
+    {
+        if (! $actor) {
+            return false;
+        }
+        if ($actor->id === $target->id) {
+            return true;
+        }
+        if ($target->user_type === 'admin' && ! $actor->checkPermissionTo('GIAM_ROLE_MANAGE', 'web')) {
+            return false;
+        }
+
+        return $this->getEffectivePermissions($target)->diff($this->getEffectivePermissions($actor))->isEmpty();
     }
 
     /**
@@ -303,6 +357,24 @@ class PermissionGrantAuthorityService
                     "Lock-out rejected: deactivating user [{$targetUser->username}] would leave no active user with {$criticalPerm}."
                 );
             }
+        }
+    }
+
+    /**
+     * Prevent an admin password reset or username change on the last active GIAM_ROLE_MANAGE holder.
+     * Both actions revoke all sessions; a failed temp-password delivery or forgotten username
+     * would then leave nobody able to manage GIAM roles.
+     *
+     * @throws HttpException
+     */
+    public function validateCredentialChangeLockout(User $targetUser, string $actionLabel): void
+    {
+        if ($targetUser->checkPermissionTo('GIAM_ROLE_MANAGE', 'web')
+            && ! $this->hasAnotherActivePermissionHolder($targetUser->id, 'GIAM_ROLE_MANAGE')) {
+            throw new HttpException(
+                409,
+                "Lock-out rejected: {$actionLabel} for user [{$targetUser->username}] is blocked because they are the last active user with GIAM_ROLE_MANAGE."
+            );
         }
     }
 

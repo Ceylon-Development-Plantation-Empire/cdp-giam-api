@@ -39,6 +39,16 @@ class AppServiceProvider extends ServiceProvider
             return Limit::perMinute(5)->by($request->ip());
         });
 
+        // B2. Admin-initiated password reset limiter: per acting admin AND per target user (not per IP)
+        RateLimiter::for('admin-password-reset', function (Request $request) {
+            $actorId = $request->user()?->id ?? 'guest';
+            $targetId = (string) $request->route('id');
+            return [
+                Limit::perMinute(5)->by('admin-reset-actor:' . $actorId),
+                Limit::perHour(3)->by('admin-reset-target:' . $targetId),
+            ];
+        });
+
         // C. SSO limiter (authorize, token exchange)
         RateLimiter::for('sso', function (Request $request) {
             return Limit::perMinute(15)->by($request->user()?->id ?? $request->ip());

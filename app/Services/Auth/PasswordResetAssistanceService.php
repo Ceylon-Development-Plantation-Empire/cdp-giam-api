@@ -120,6 +120,9 @@ class PasswordResetAssistanceService
             $targetUser->lockout_until = null;
             $targetUser->save();
 
+            // The old password is gone: sign the user out everywhere
+            app(\App\Services\Auth\SessionRevocationService::class)->revokeAll($targetUser, 'PASSWORD_RESET_ASSISTANCE_APPROVED', $actor);
+
             // Update request status to APPROVED
             $requestModel->status = 'APPROVED';
             $requestModel->reviewed_by_user_id = $actor->id;

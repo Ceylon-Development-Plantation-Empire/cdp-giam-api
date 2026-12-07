@@ -102,6 +102,11 @@ class SsoAuthorizationService
             throw new HttpException(403, "Access denied: User does not have ACTIVE access to project [{$project->code}]. Current status: {$status}.");
         }
 
+        // No current role in a project = no access. A role the project removed (inactive after catalog sync) does not count.
+        if (! $access->roles()->where('is_active', true)->exists()) {
+            throw new HttpException(403, "Access denied: No current role is assigned for project [{$project->code}].");
+        }
+
         // 6. Generate single-use authorization code
         $code = Str::random(64);
         $codeHash = hash('sha256', $code);
@@ -252,7 +257,7 @@ class SsoAuthorizationService
             }
 
             // 5. Re-validate user_project_access status = ACTIVE at redemption time
-            $access = UserProjectAccess::with(['roles', 'permissions'])
+            $access = UserProjectAccess::with(['roles' => fn ($q) => $q->where('is_active', true)])
                 ->where('user_id', $authCode->user_id)
                 ->where('project_id', $authCode->project_id)
                 ->first();
@@ -263,6 +268,12 @@ class SsoAuthorizationService
             if (! $access || $access->status !== 'ACTIVE') {
                 $status = $access ? $access->status : 'REVOKED';
                 $burnAndReject = new HttpException(403, "Redemption rejected: User access to [{$project->code}] is no longer ACTIVE ({$status}).");
+
+                return [null, null];
+            }
+
+            if ($access->roles->isEmpty()) {
+                $burnAndReject = new HttpException(403, "Redemption rejected: No current role is assigned for project [{$project->code}].");
 
                 return [null, null];
             }
@@ -281,8 +292,7 @@ class SsoAuthorizationService
         $projectedProfile = $this->dataProjectionService->project(
             user: $user,
             project: $project,
-            roleIds: $access->roles->pluck('id')->toArray(),
-            permissionIds: $access->permissions->pluck('id')->toArray()
+            roleIds: $access->roles->pluck('id')->toArray()
         );
 
         $this->auditLogger->log(

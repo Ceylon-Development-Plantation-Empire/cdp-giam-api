@@ -99,7 +99,7 @@ class PasswordSecurityService
         $expirySriLanka = $expiresAt->copy()->timezone('Asia/Colombo')->format('j M Y, g:i A');
 
         if (! empty($user->email)) {
-            $frontendUrl = config('app.frontend_url', 'http://localhost:3000');
+            $frontendUrl = config('app.frontend_url');
             $loginUrl = rtrim((string) $frontendUrl, '/') . '/login';
 
             try {
@@ -367,6 +367,7 @@ class PasswordSecurityService
             $user->self_service_reset_count += 1;
             $user->password = Hash::make($newPassword);
             $user->must_change_password = false;
+            $user->temp_password_expires_at = null;
             $user->password_changed_at = now();
             $user->failed_login_attempts = 0;
             $user->lockout_until = null;
@@ -386,8 +387,8 @@ class PasswordSecurityService
             // Trigger credential verifier projection to active projects
             $this->projectionService->syncCredentialChange($user, $user->password);
 
-            // Revoke all existing JWTs for this user across all sessions
-            \App\Services\Auth\SimpleJwtService::revokeAllForUser($user->id);
+            // Sign the user out everywhere (JWTs, web sessions, remember-me)
+            app(\App\Services\Auth\SessionRevocationService::class)->revokeAll($user, 'PASSWORD_RESET_SELF_SERVICE');
 
             return $user;
         });
@@ -398,7 +399,7 @@ class PasswordSecurityService
      */
     protected function sendResetEmailSafe(User $user, string $rawToken): void
     {
-        $frontendUrl = rtrim((string) config('app.frontend_url', 'http://localhost:3000'), '/');
+        $frontendUrl = rtrim((string) config('app.frontend_url'), '/');
         $resetUrl = "{$frontendUrl}/reset-password?token={$rawToken}";
 
         try {

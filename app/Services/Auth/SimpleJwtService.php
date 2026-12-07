@@ -28,7 +28,7 @@ class SimpleJwtService
         ]));
 
         $payload = self::base64UrlEncode(json_encode([
-            'iss' => config('app.url', 'http://127.0.0.1:8000'),
+            'iss' => config('app.url'),
             'sub' => $user->id,
             'canonical_sub' => 'usr:' . $user->id,
             'principal_type' => 'employee',

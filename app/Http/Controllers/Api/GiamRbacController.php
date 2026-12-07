@@ -150,6 +150,29 @@ class GiamRbacController extends Controller
     }
 
     /**
+     * GIAM roles for pick lists (create user, onboarding, edit user, review access request):
+     * id, name, description and whether the signed-in user may grant it. No permission lists.
+     */
+    public function roleOptions(Request $request): JsonResponse
+    {
+        $effectivePerms = array_flip($this->grantAuthorityService->getEffectivePermissions($request->user())->all());
+
+        $data = Role::where('guard_name', 'web')
+            ->with('permissions:id,name')
+            ->orderBy('name')
+            ->get()
+            ->map(fn ($role) => [
+                'id' => $role->id,
+                'name' => $role->name,
+                'description' => $role->description,
+                'is_grantable' => $role->permissions->every(fn ($perm) => isset($effectivePerms[$perm->name])),
+            ])
+            ->values();
+
+        return response()->json(['status' => 'success', 'data' => $data]);
+    }
+
+    /**
      * Get single GIAM internal role details.
      */
     public function showRole(int $id): JsonResponse
@@ -337,9 +360,10 @@ class GiamRbacController extends Controller
     {
         $role = Role::where('guard_name', 'web')->findOrFail($id);
 
+        // 'present' (not 'required'): an empty list is valid and means "this role has no permissions".
         $validated = $request->validate([
-            'permissions' => ['required', 'array'],
-            'permissions.*' => ['string'],
+            'permissions' => ['present', 'array'],
+            'permissions.*' => ['string', 'distinct'],
         ]);
 
         $requestedNames = $validated['permissions'];
