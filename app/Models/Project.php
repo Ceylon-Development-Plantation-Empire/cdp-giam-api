@@ -34,35 +34,11 @@ class Project extends Model
     }
 
     /**
-     * Get the modules defined by this project.
-     */
-    public function modules(): HasMany
-    {
-        return $this->hasMany(ProjectModule::class, 'project_id');
-    }
-
-    /**
      * Get the roles defined by this project.
      */
     public function roles(): HasMany
     {
         return $this->hasMany(ProjectRole::class, 'project_id');
-    }
-
-    /**
-     * Get the permission groups defined by this project.
-     */
-    public function permissionGroups(): HasMany
-    {
-        return $this->hasMany(ProjectPermissionGroup::class, 'project_id');
-    }
-
-    /**
-     * Get the permissions defined by this project.
-     */
-    public function permissions(): HasMany
-    {
-        return $this->hasMany(ProjectPermission::class, 'project_id');
     }
 
     /**

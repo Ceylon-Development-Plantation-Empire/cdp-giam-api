@@ -9,13 +9,12 @@ use App\Http\Controllers\Api\DraftController;
 use App\Http\Controllers\Api\EmployeeController;
 use App\Http\Controllers\Api\GiamRbacController;
 use App\Http\Controllers\Api\Integrations\ProjectResourceController;
-use App\Http\Controllers\Api\Integrations\ReceiveMasterDataController;
-use App\Http\Controllers\Api\MasterDataDistributionController;
 use App\Http\Controllers\Api\OrganizationMasterDataController;
 use App\Http\Controllers\Api\PasswordResetAssistanceAdminController;
 use App\Http\Controllers\Api\ProjectAccessRequestController;
 use App\Http\Controllers\Api\ProjectApiKeyAdminController;
 use App\Http\Controllers\Api\ProjectCatalogController;
+use App\Http\Controllers\Api\ProjectConnectorController;
 use App\Http\Controllers\Api\ProjectController;
 use App\Http\Controllers\Api\ProjectIntegrationController;
 use App\Http\Controllers\Api\ReportController;
@@ -69,7 +68,7 @@ Route::prefix('v1')->group(function () {
         // Password Reset Assistance Administration
         Route::prefix('admin/password-reset-requests')->group(function () {
             Route::get('/', [PasswordResetAssistanceAdminController::class, 'index'])->middleware('giam.permission:USER_VIEW');
-            Route::post('/{id}/approve', [PasswordResetAssistanceAdminController::class, 'approve'])->middleware(['giam.permission:USER_UPDATE', 'throttle:sensitive-writes']);
+            Route::post('/{id}/approve', [PasswordResetAssistanceAdminController::class, 'approve'])->middleware(['giam.permission:USER_PASSWORD_RESET', 'throttle:sensitive-writes']);
             Route::post('/{id}/reject', [PasswordResetAssistanceAdminController::class, 'reject'])->middleware(['giam.permission:USER_UPDATE', 'throttle:sensitive-writes']);
         });
 
@@ -101,6 +100,8 @@ Route::prefix('v1')->group(function () {
             Route::put('/{id}', [UserController::class, 'update'])->middleware(['giam.permission:USER_UPDATE', 'throttle:sensitive-writes']);
             Route::patch('/{id}/status', [UserController::class, 'updateStatus'])->middleware(['giam.permission:USER_DEACTIVATE', 'throttle:sensitive-writes']);
             Route::post('/{id}/resend-credentials', [UserController::class, 'resendCredentials'])->middleware(['giam.permission:USER_UPDATE', 'throttle:sensitive-writes']);
+            Route::post('/{id}/reset-password', [UserController::class, 'resetPassword'])->middleware(['giam.permission:USER_PASSWORD_RESET', 'throttle:admin-password-reset']);
+            Route::patch('/{id}/username', [UserController::class, 'updateUsername'])->middleware(['giam.permission:USER_USERNAME_UPDATE', 'throttle:sensitive-writes']);
             Route::delete('/{id}', [UserController::class, 'destroy'])->middleware(['giam.permission:USER_DEACTIVATE', 'throttle:sensitive-writes']);
             Route::post('/{id}/restore', [UserController::class, 'restore'])->middleware(['giam.permission:USER_DEACTIVATE', 'throttle:sensitive-writes']);
 
@@ -124,6 +125,8 @@ Route::prefix('v1')->group(function () {
         // Projects Registry & Integrations (Read, Status & Health/Sync Operations)
         Route::prefix('projects')->group(function () {
             Route::get('/', [ProjectController::class, 'index'])->middleware('giam.permission:PROJECT_VIEW');
+            // Names only (id, code, name) of active projects, for pick lists such as the onboarding project request
+            Route::get('/options', [ProjectController::class, 'options'])->middleware('giam.permission:PROJECT_VIEW,EMPLOYEE_CREATE,ACCESS_ASSIGN');
             Route::post('/', [ProjectController::class, 'store'])->middleware(['giam.permission:PROJECT_MANAGE', 'throttle:sensitive-writes']);
             Route::get('/{id}', [ProjectController::class, 'show'])->middleware('giam.permission:PROJECT_VIEW');
             Route::put('/{id}', [ProjectController::class, 'update'])->middleware(['giam.permission:PROJECT_MANAGE', 'throttle:sensitive-writes']);
@@ -142,8 +145,17 @@ Route::prefix('v1')->group(function () {
             Route::post('/{id}/integration/deactivate', [ProjectIntegrationController::class, 'deactivate'])->middleware(['giam.permission:PROJECT_MANAGE', 'throttle:sensitive-writes']);
 
             // RBAC Catalog Discovery & Display
-            Route::get('/{id}/catalog', [ProjectCatalogController::class, 'show'])->middleware('giam.permission:PROJECT_VIEW');
+            Route::get('/{id}/catalog', [ProjectCatalogController::class, 'show'])->middleware('giam.permission:PROJECT_VIEW,EMPLOYEE_CREATE,ACCESS_ASSIGN');
             Route::post('/{id}/sync-catalog', [ProjectCatalogController::class, 'sync'])->middleware(['giam.permission:PROJECT_MANAGE', 'throttle:catalog-sync']);
+
+            // Project database connector (link existing project users; Super Admin sets the DB login)
+            Route::get('/{id}/connector', [ProjectConnectorController::class, 'show'])->middleware('giam.permission:PROJECT_CONNECTOR_MANAGE');
+            Route::put('/{id}/connector', [ProjectConnectorController::class, 'update'])->middleware(['giam.permission:PROJECT_CONNECTOR_MANAGE', 'throttle:sensitive-writes']);
+            Route::post('/{id}/connector/test', [ProjectConnectorController::class, 'test'])->middleware(['giam.permission:PROJECT_CONNECTOR_MANAGE', 'throttle:sensitive-writes']);
+            Route::get('/{id}/connector/users', [ProjectConnectorController::class, 'users'])->middleware('giam.permission:ACCESS_ASSIGN');
+            Route::post('/{id}/connector/link', [ProjectConnectorController::class, 'link'])->middleware(['giam.permission:ACCESS_ASSIGN', 'throttle:sensitive-writes']);
+            Route::post('/{id}/connector/unlink', [ProjectConnectorController::class, 'unlink'])->middleware(['giam.permission:ACCESS_REVOKE', 'throttle:sensitive-writes']);
+            Route::post('/{id}/connector/refresh-roles', [ProjectConnectorController::class, 'refreshRoles'])->middleware(['giam.permission:ACCESS_ASSIGN', 'throttle:sensitive-writes']);
 
             // Project Inbound API Keys Management
             Route::get('/{id}/api-keys', [ProjectApiKeyAdminController::class, 'index'])->middleware('giam.permission:PROJECT_MANAGE');
@@ -170,6 +182,7 @@ Route::prefix('v1')->group(function () {
             Route::get('/access/export/csv', [ReportController::class, 'exportAccessCsv'])->middleware('giam.permission:REPORT_EXPORT');
             Route::get('/access/export/pdf', [ReportController::class, 'exportAccessPdf'])->middleware('giam.permission:REPORT_EXPORT');
             Route::get('/audit/export/csv', [ReportController::class, 'exportAuditCsv'])->middleware(['giam.permission:REPORT_EXPORT', 'giam.permission:AUDIT_VIEW']);
+            Route::get('/password-rollout', [ReportController::class, 'passwordRollout'])->middleware('giam.permission:REPORT_VIEW');
         });
 
         // GIAM Internal RBAC Hierarchy, Roles, Modules, Permission Groups, and Permissions
@@ -177,6 +190,8 @@ Route::prefix('v1')->group(function () {
             Route::get('/hierarchy', [GiamRbacController::class, 'hierarchy'])->middleware('giam.permission:GIAM_ROLE_VIEW');
 
             // Roles (Protected strictly by GIAM_ROLE_VIEW to prevent unauthorized HR inspection)
+            // Pick list for screens that assign a GIAM role (names only, no permission lists)
+            Route::get('/roles/options', [GiamRbacController::class, 'roleOptions'])->middleware('giam.permission:GIAM_ROLE_VIEW,USER_CREATE,USER_UPDATE,EMPLOYEE_CREATE,ACCESS_ASSIGN');
             Route::get('/roles', [GiamRbacController::class, 'roles'])->middleware('giam.permission:GIAM_ROLE_VIEW');
             Route::get('/roles/{id}', [GiamRbacController::class, 'showRole'])->middleware('giam.permission:GIAM_ROLE_VIEW');
             Route::post('/roles', [GiamRbacController::class, 'storeRole'])->middleware('giam.permission:GIAM_ROLE_MANAGE');
@@ -205,79 +220,68 @@ Route::prefix('v1')->group(function () {
 
         // Universal Bulk Ingestion Hub
         Route::prefix('bulk-import')->group(function () {
-            Route::get('/templates/{entity}', [BulkImportController::class, 'downloadTemplate'])->middleware('giam.permission:USER_CREATE,EMPLOYEE_CREATE');
-            Route::get('/readiness', [BulkImportController::class, 'getReadiness'])->middleware('giam.permission:USER_CREATE,EMPLOYEE_CREATE');
-            Route::get('/jobs', [BulkImportController::class, 'listJobs'])->middleware('giam.permission:USER_CREATE,EMPLOYEE_CREATE');
-            Route::get('/jobs/{uuid}', [BulkImportController::class, 'getJobStatus'])->middleware('giam.permission:USER_CREATE,EMPLOYEE_CREATE');
-            Route::get('/jobs/{uuid}/error-report', [BulkImportController::class, 'downloadErrorReport'])->middleware('giam.permission:USER_CREATE,EMPLOYEE_CREATE');
-            Route::post('/{entity}', [BulkImportController::class, 'import'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
+            Route::get('/templates/{entity}', [BulkImportController::class, 'downloadTemplate'])->middleware('giam.permission:USER_CREATE,EMPLOYEE_CREATE,MASTER_DATA_MANAGE');
+            Route::get('/readiness', [BulkImportController::class, 'getReadiness'])->middleware('giam.permission:USER_CREATE,EMPLOYEE_CREATE,MASTER_DATA_MANAGE');
+            Route::get('/jobs', [BulkImportController::class, 'listJobs'])->middleware('giam.permission:USER_CREATE,EMPLOYEE_CREATE,MASTER_DATA_MANAGE');
+            Route::get('/jobs/{uuid}', [BulkImportController::class, 'getJobStatus'])->middleware('giam.permission:USER_CREATE,EMPLOYEE_CREATE,MASTER_DATA_MANAGE');
+            Route::get('/jobs/{uuid}/error-report', [BulkImportController::class, 'downloadErrorReport'])->middleware('giam.permission:USER_CREATE,EMPLOYEE_CREATE,MASTER_DATA_MANAGE');
+            Route::post('/{entity}', [BulkImportController::class, 'import'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE,MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
         });
 
         // Organization Master Data Administration
         Route::prefix('master-data')->group(function () {
             // Countries
             Route::get('/countries', [OrganizationMasterDataController::class, 'countries'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW');
-            Route::post('/countries', [OrganizationMasterDataController::class, 'storeCountry'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
-            Route::put('/countries/{id}', [OrganizationMasterDataController::class, 'updateCountry'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
-            Route::delete('/countries/{id}', [OrganizationMasterDataController::class, 'deleteCountry'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
+            Route::post('/countries', [OrganizationMasterDataController::class, 'storeCountry'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
+            Route::put('/countries/{id}', [OrganizationMasterDataController::class, 'updateCountry'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
+            Route::delete('/countries/{id}', [OrganizationMasterDataController::class, 'deleteCountry'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
 
             // Provinces
             Route::get('/provinces', [OrganizationMasterDataController::class, 'provinces'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW');
-            Route::post('/provinces', [OrganizationMasterDataController::class, 'storeProvince'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
-            Route::put('/provinces/{id}', [OrganizationMasterDataController::class, 'updateProvince'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
-            Route::delete('/provinces/{id}', [OrganizationMasterDataController::class, 'deleteProvince'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
+            Route::post('/provinces', [OrganizationMasterDataController::class, 'storeProvince'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
+            Route::put('/provinces/{id}', [OrganizationMasterDataController::class, 'updateProvince'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
+            Route::delete('/provinces/{id}', [OrganizationMasterDataController::class, 'deleteProvince'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
 
             // Zones
             Route::get('/zones', [OrganizationMasterDataController::class, 'zones'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW');
-            Route::post('/zones', [OrganizationMasterDataController::class, 'storeZone'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
-            Route::put('/zones/{id}', [OrganizationMasterDataController::class, 'updateZone'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
-            Route::delete('/zones/{id}', [OrganizationMasterDataController::class, 'deleteZone'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
+            Route::post('/zones', [OrganizationMasterDataController::class, 'storeZone'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
+            Route::put('/zones/{id}', [OrganizationMasterDataController::class, 'updateZone'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
+            Route::delete('/zones/{id}', [OrganizationMasterDataController::class, 'deleteZone'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
 
             // Regions
             Route::get('/regions', [OrganizationMasterDataController::class, 'regions'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW');
-            Route::post('/regions', [OrganizationMasterDataController::class, 'storeRegion'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
-            Route::put('/regions/{id}', [OrganizationMasterDataController::class, 'updateRegion'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
-            Route::delete('/regions/{id}', [OrganizationMasterDataController::class, 'deleteRegion'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
+            Route::post('/regions', [OrganizationMasterDataController::class, 'storeRegion'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
+            Route::put('/regions/{id}', [OrganizationMasterDataController::class, 'updateRegion'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
+            Route::delete('/regions/{id}', [OrganizationMasterDataController::class, 'deleteRegion'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
 
             // Groups
             Route::get('/groups', [OrganizationMasterDataController::class, 'groups'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW');
-            Route::post('/groups', [OrganizationMasterDataController::class, 'storeGroup'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
-            Route::put('/groups/{id}', [OrganizationMasterDataController::class, 'updateGroup'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
-            Route::delete('/groups/{id}', [OrganizationMasterDataController::class, 'deleteGroup'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
+            Route::post('/groups', [OrganizationMasterDataController::class, 'storeGroup'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
+            Route::put('/groups/{id}', [OrganizationMasterDataController::class, 'updateGroup'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
+            Route::delete('/groups/{id}', [OrganizationMasterDataController::class, 'deleteGroup'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
 
             // Branches
             Route::get('/branches', [OrganizationMasterDataController::class, 'branches'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW');
-            Route::post('/branches', [OrganizationMasterDataController::class, 'storeBranch'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
-            Route::put('/branches/{id}', [OrganizationMasterDataController::class, 'updateBranch'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
-            Route::delete('/branches/{id}', [OrganizationMasterDataController::class, 'deleteBranch'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
+            Route::post('/branches', [OrganizationMasterDataController::class, 'storeBranch'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
+            Route::put('/branches/{id}', [OrganizationMasterDataController::class, 'updateBranch'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
+            Route::delete('/branches/{id}', [OrganizationMasterDataController::class, 'deleteBranch'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
 
             // Departments
             Route::get('/departments', [OrganizationMasterDataController::class, 'departments'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW');
-            Route::post('/departments', [OrganizationMasterDataController::class, 'storeDepartment'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
-            Route::put('/departments/{id}', [OrganizationMasterDataController::class, 'updateDepartment'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
-            Route::delete('/departments/{id}', [OrganizationMasterDataController::class, 'deleteDepartment'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
+            Route::post('/departments', [OrganizationMasterDataController::class, 'storeDepartment'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
+            Route::put('/departments/{id}', [OrganizationMasterDataController::class, 'updateDepartment'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
+            Route::delete('/departments/{id}', [OrganizationMasterDataController::class, 'deleteDepartment'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
 
             // Designations
             Route::get('/designations', [OrganizationMasterDataController::class, 'designations'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW');
-            Route::post('/designations', [OrganizationMasterDataController::class, 'storeDesignation'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
-            Route::put('/designations/{id}', [OrganizationMasterDataController::class, 'updateDesignation'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
-            Route::delete('/designations/{id}', [OrganizationMasterDataController::class, 'deleteDesignation'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
+            Route::post('/designations', [OrganizationMasterDataController::class, 'storeDesignation'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
+            Route::put('/designations/{id}', [OrganizationMasterDataController::class, 'updateDesignation'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
+            Route::delete('/designations/{id}', [OrganizationMasterDataController::class, 'deleteDesignation'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
 
             // Employee Hierarchy Tree & Manager Assignment
             Route::get('/hierarchy', [OrganizationMasterDataController::class, 'hierarchy'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW');
-            Route::put('/hierarchy/{id}/reporting-manager', [OrganizationMasterDataController::class, 'updateReportingManager'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE', 'throttle:sensitive-writes']);
+            Route::put('/hierarchy/{id}/reporting-manager', [OrganizationMasterDataController::class, 'updateReportingManager'])->middleware(['giam.permission:MASTER_DATA_MANAGE', 'throttle:sensitive-writes']);
 
-            // Master Data Distribution Management
-            Route::prefix('distribution')->group(function () {
-                Route::get('/projects', [MasterDataDistributionController::class, 'projects'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW,PROJECT_VIEW');
-                Route::put('/projects/{projectId}', [MasterDataDistributionController::class, 'updateProjectConfig'])->middleware(['giam.permission:PROJECT_MANAGE', 'throttle:sensitive-writes']);
-                Route::get('/settings', [MasterDataDistributionController::class, 'settings'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW,PROJECT_VIEW');
-                Route::put('/settings', [MasterDataDistributionController::class, 'updateSettings'])->middleware(['giam.permission:PROJECT_MANAGE', 'throttle:sensitive-writes']);
-                Route::get('/failures', [MasterDataDistributionController::class, 'failures'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW,PROJECT_VIEW');
-                Route::post('/targets/{targetId}/retry', [MasterDataDistributionController::class, 'retry'])->middleware(['giam.permission:USER_CREATE,EMPLOYEE_CREATE,PROJECT_MANAGE', 'throttle:sensitive-writes']);
-            });
-            Route::get('/distributions', [MasterDataDistributionController::class, 'index'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW,PROJECT_VIEW');
-            Route::get('/distributions/{id}', [MasterDataDistributionController::class, 'show'])->middleware('giam.permission:USER_VIEW,EMPLOYEE_VIEW,PROJECT_VIEW');
         });
 
         // Data Export Hub
@@ -288,7 +292,7 @@ Route::prefix('v1')->group(function () {
 
         // Database Management (Snapshot Backups)
         Route::prefix('database')->group(function () {
-            Route::post('/export-sql', [DatabaseManagementController::class, 'exportSnapshot'])->middleware(['giam.permission:GIAM_ROLE_MANAGE', 'throttle:sensitive-writes']);
+            Route::post('/export-sql', [DatabaseManagementController::class, 'exportSnapshot'])->middleware(['giam.permission:DATABASE_BACKUP', 'throttle:sensitive-writes']);
         });
         });
     });
@@ -320,9 +324,5 @@ Route::prefix('v1')->group(function () {
         Route::get('/provinces', [ProjectResourceController::class, 'provinces'])
             ->middleware('project.resource:provinces:read');
     });
-
-    // Inbound Master Data Distribution Receiver (Authenticated via X-API-KEY)
-    Route::post('/integrations/master-data/receive', [ReceiveMasterDataController::class, 'receive'])
-        ->middleware(['project.api_key', 'throttle:project-resource-api']);
 });
 

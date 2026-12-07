@@ -74,7 +74,7 @@ class ProjectAccessRequestController extends Controller
         }
 
         $requests = $query->orderBy('created_at', 'desc')
-            ->paginate($request->integer('per_page', 15));
+            ->paginate($this->perPage($request));
 
         return response()->json([
             'status' => 'success',
@@ -127,10 +127,8 @@ class ProjectAccessRequestController extends Controller
 
         $validated = $request->validate([
             'project_id' => ['required', 'integer', 'exists:projects,id'],
-            'role_ids' => ['required', 'array', 'min:1'],
+            'role_ids' => ['required', 'array', 'min:1', 'max:1'],
             'role_ids.*' => ['integer', 'exists:project_roles,id'],
-            'permission_ids' => ['nullable', 'array'],
-            'permission_ids.*' => ['integer', 'exists:project_permissions,id'],
         ]);
 
         return DB::transaction(function () use ($validated, $id, $actor) {
@@ -188,7 +186,6 @@ class ProjectAccessRequestController extends Controller
                 user: $user,
                 projectId: $project->id,
                 roleIds: $validated['role_ids'],
-                permissionIds: $validated['permission_ids'] ?? [],
                 actor: $actor
             );
 

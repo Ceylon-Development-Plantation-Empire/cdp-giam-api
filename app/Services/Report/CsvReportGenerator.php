@@ -72,8 +72,7 @@ class CsvReportGenerator
                 'Project Code',
                 'Project Name',
                 'Access Status',
-                'Roles',
-                'Direct Permissions',
+                'Role',
                 'Assigned At',
             ]);
 
@@ -97,7 +96,6 @@ class CsvReportGenerator
                         $project?->name ?? 'N/A',
                         $access->status,
                         $access->roles->pluck('name')->implode(', '),
-                        $access->permissions->pluck('name')->implode(', '),
                         $access->created_at?->toDateTimeString() ?? 'N/A',
                     ];
 

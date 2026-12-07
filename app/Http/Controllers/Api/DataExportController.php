@@ -29,8 +29,6 @@ class DataExportController extends Controller
         'audit_logs',
         'projects',
         'project_roles',
-        'project_modules',
-        'project_permissions',
         'user_project_access',
         'user_project_roles',
     ];
@@ -59,6 +57,15 @@ class DataExportController extends Controller
         }
 
         $filename = "{$table}_export_" . now()->format('Ymd_His') . ".csv";
+
+        // A table copy (often personal data) leaves the system: record who took it
+        app(\App\Services\Audit\AuditLoggerService::class)->log(
+            action: 'DATA_TABLE_EXPORTED',
+            entityType: 'Database',
+            entityId: $table,
+            afterData: ['table' => $table, 'filename' => $filename],
+            request: $request
+        );
 
         return response()->streamDownload(function () use ($table) {
             $handle = fopen('php://output', 'w');

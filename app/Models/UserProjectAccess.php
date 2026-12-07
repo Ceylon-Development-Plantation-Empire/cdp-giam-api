@@ -92,31 +92,10 @@ class UserProjectAccess extends Model
     }
 
     /**
-     * Get the direct project permissions assigned under this access entitlement.
-     */
-    public function permissions(): BelongsToMany
-    {
-        return $this->belongsToMany(
-            ProjectPermission::class,
-            'user_project_permissions',
-            'user_project_access_id',
-            'project_permission_id'
-        )->withPivot(['external_permission_id', 'is_granted', 'assigned_at']);
-    }
-
-    /**
      * Get the user project role pivot records.
      */
     public function userProjectRoles(): HasMany
     {
         return $this->hasMany(UserProjectRole::class, 'user_project_access_id');
-    }
-
-    /**
-     * Get the user project permission pivot records.
-     */
-    public function userProjectPermissions(): HasMany
-    {
-        return $this->hasMany(UserProjectPermission::class, 'user_project_access_id');
     }
 }

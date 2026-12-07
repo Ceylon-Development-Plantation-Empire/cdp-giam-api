@@ -16,6 +16,15 @@ class DatabaseManagementController extends Controller
     {
         $filename = "giam_database_backup_" . now()->format('Ymd_His') . ".sql";
 
+        // A full copy of personal data leaves the system: record who took it
+        app(\App\Services\Audit\AuditLoggerService::class)->log(
+            action: 'DATABASE_SNAPSHOT_EXPORTED',
+            entityType: 'Database',
+            entityId: 'giam',
+            afterData: ['filename' => $filename],
+            request: $request
+        );
+
         return response()->streamDownload(function () {
             $handle = fopen('php://output', 'w');
             fwrite($handle, "-- GIAM Enterprise Database Snapshot\n");
@@ -42,13 +51,9 @@ class DatabaseManagementController extends Controller
                 'giam_modules',
                 'giam_permission_groups',
                 'projects',
-                'project_modules',
                 'project_roles',
-                'project_permission_groups',
-                'project_permissions',
                 'user_project_access',
                 'user_project_roles',
-                'user_project_permissions',
                 'project_access_requests',
                 'sync_jobs',
                 'user_creation_drafts',

@@ -22,10 +22,8 @@ class UpdateProjectAccessRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'role_ids' => ['nullable', 'array'],
+            'role_ids' => ['required', 'array', 'size:1'],
             'role_ids.*' => ['integer', 'exists:project_roles,id'],
-            'permission_ids' => ['nullable', 'array'],
-            'permission_ids.*' => ['integer', 'exists:project_permissions,id'],
             'version' => ['nullable', 'integer'],
         ];
     }
@@ -38,8 +36,9 @@ class UpdateProjectAccessRequest extends FormRequest
     public function messages(): array
     {
         return [
+            'role_ids.required' => 'A project role is required.',
+            'role_ids.size' => 'Exactly one project role must be selected.',
             'role_ids.*.exists' => 'One or more selected roles do not exist in the catalog.',
-            'permission_ids.*.exists' => 'One or more selected permissions do not exist in the catalog.',
         ];
     }
 }

@@ -58,8 +58,6 @@ class ProjectOnboardingService
     {
         $existing = $project->integration;
 
-        $defaultUserFields = ProjectIntegration::VALID_PROJECTION_FIELDS;
-
         // Resolve integration status explicitly; do not silently coerce invalid statuses
         $status = $existing?->status ?? 'offline';
         if (array_key_exists('integration_status', $data)) {
@@ -75,12 +73,14 @@ class ProjectOnboardingService
         }
 
         $updateData = [
-            'api_base_url' => (string) ($data['api_base_url'] ?? ($project->base_url ? $project->base_url . '/api/giam/integration' : '')),
+            // Keep the saved URL when the request leaves it out; only build a default for a new integration.
+            'api_base_url' => (string) ($data['api_base_url']
+                ?? ($existing?->api_base_url ?: ($project->base_url ? $project->base_url . '/api/giam/integration' : ''))),
             'auth_method' => (string) ($data['auth_method'] ?? ($existing?->auth_method ?? 'bearer_token')),
             'sync_enabled' => (bool) ($data['sync_enabled'] ?? ($existing?->sync_enabled ?? false)),
+            'allow_giam_passwords' => (bool) ($data['allow_giam_passwords'] ?? ($existing?->allow_giam_passwords ?? true)),
             'sso_enabled' => (bool) ($data['sso_enabled'] ?? ($existing?->sso_enabled ?? false)),
             'status' => $status,
-            'allowed_user_fields' => $data['allowed_user_fields'] ?? ($existing?->allowed_user_fields ?? $defaultUserFields),
             'redirect_uris' => $data['redirect_uris'] ?? ($existing?->redirect_uris ?? []),
         ];
 
@@ -129,7 +129,6 @@ class ProjectOnboardingService
                     'auth_method' => 'bearer_token',
                     'sync_enabled' => false,
                     'sso_enabled' => false,
-                    'allowed_user_fields' => ProjectIntegration::VALID_PROJECTION_FIELDS,
                     'redirect_uris' => [],
                 ]);
             }
@@ -427,10 +426,6 @@ class ProjectOnboardingService
 
         if ($redirectUris !== null) {
             $integrationData['redirect_uris'] = $redirectUris;
-        }
-
-        if (array_key_exists('allowed_user_fields', $integ)) {
-            $integrationData['allowed_user_fields'] = $integ['allowed_user_fields'];
         }
 
         if (array_key_exists('allowed_resources', $integ)) {

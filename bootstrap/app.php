@@ -32,6 +32,13 @@ return Application::configure(basePath: dirname(__DIR__))
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions) {
+        // Audit blocked privilege escalation. Runs while the response is built, after any DB
+        // transaction around the request has rolled back. Returns null so the normal 403 JSON follows.
+        $exceptions->render(function (\App\Exceptions\PrivilegeEscalationException $e, $request) {
+            $e->audit();
+
+            return null;
+        });
         $exceptions->render(function (\Illuminate\Auth\AuthenticationException $e, $request) {
             return response()->json(['message' => 'Unauthenticated.'], 401);
         });

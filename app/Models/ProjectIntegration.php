@@ -12,38 +12,30 @@ class ProjectIntegration extends Model
     use HasFactory;
 
     /**
-     * Permitted projection fields for external project integrations.
+     * The attributes that are mass assignable.
+     *
+     * @var list<string>
      */
-    public const VALID_PROJECTION_FIELDS = [
-        'employee_code',
-        'f_name',
-        'l_name',
-        'full_name',
-        'name_with_initials',
+    /**
+     * Personal employee data that GIAM never shares with projects, whatever a project's
+     * allowed_resource_fields says (GIAM is authentication and authorization only).
+     */
+    public const PERSONAL_EMPLOYEE_FIELDS = [
         'id_type',
         'id_number',
         'date_of_birth',
-        'email',
         'phone',
         'phone_primary',
         'phone_secondary',
+        'have_whatsapp',
+        'whatsapp_number',
         'address_line_1',
         'city',
         'state',
         'country',
         'postal_code',
-        'department_code',
-        'designation_code',
-        'reporting_manager_code',
-        'start_date',
-        'end_date',
     ];
 
-    /**
-     * The attributes that are mass assignable.
-     *
-     * @var list<string>
-     */
     protected $fillable = [
         'project_id',
         'api_base_url',
@@ -52,13 +44,10 @@ class ProjectIntegration extends Model
         'client_secret',
         'encrypted_client_secret',
         'redirect_uris',
-        'allowed_user_fields',
         'allowed_resources',
         'allowed_resource_fields',
         'sync_enabled',
-        'master_data_distribution_enabled',
-        'master_data_receive_endpoint',
-        'supported_master_data_entities',
+        'allow_giam_passwords',
         'sso_enabled',
         'status',
         'previous_encrypted_client_secret',
@@ -68,7 +57,6 @@ class ProjectIntegration extends Model
         'last_verified_at',
         'last_health_check_at',
         'last_sync_catalog_at',
-        'last_master_data_sync_at',
     ];
 
     /**
@@ -87,22 +75,39 @@ class ProjectIntegration extends Model
      *
      * @return array<string, string>
      */
+    /**
+     * Fields a project may read for one resource type (e.g. 'employees').
+     * Personal employee fields are always removed. Returns [] when nothing is configured.
+     *
+     * @return array<int, string>
+     */
+    public function resourceFields(string $resourceKey): array
+    {
+        $fields = $this->allowed_resource_fields[$resourceKey] ?? [];
+        if (! is_array($fields)) {
+            return [];
+        }
+
+        if ($resourceKey === 'employees') {
+            $fields = array_diff($fields, self::PERSONAL_EMPLOYEE_FIELDS);
+        }
+
+        return array_values($fields);
+    }
+
     protected function casts(): array
     {
         return [
             'redirect_uris' => 'array',
-            'allowed_user_fields' => 'array',
             'allowed_resources' => 'array',
             'allowed_resource_fields' => 'array',
-            'supported_master_data_entities' => 'array',
             'sync_enabled' => 'boolean',
-            'master_data_distribution_enabled' => 'boolean',
+            'allow_giam_passwords' => 'boolean',
             'sso_enabled' => 'boolean',
             'previous_secret_expires_at' => 'datetime',
             'last_verified_at' => 'datetime',
             'last_health_check_at' => 'datetime',
             'last_sync_catalog_at' => 'datetime',
-            'last_master_data_sync_at' => 'datetime',
         ];
     }
 

@@ -41,10 +41,9 @@ class ProjectResourceController extends Controller
         $apiKey = $request->attributes->get('authenticated_api_key');
 
         // Bounded pagination: min 1, max 100, default 25
-        $perPage = (int) $request->input('per_page', 25);
-        $perPage = max(1, min(100, $perPage));
+        $perPage = $this->perPage($request, 25);
 
-        $allowedFields = $project?->integration?->allowed_resource_fields['employees'] ?? [];
+        $allowedFields = $project?->integration?->resourceFields('employees') ?? [];
         $relationsToLoad = $this->resolveEmployeeRelationsToLoad(is_array($allowedFields) ? $allowedFields : []);
 
         $query = Employee::query();
@@ -126,7 +125,7 @@ class ProjectResourceController extends Controller
         /** @var ProjectApiKey|null $apiKey */
         $apiKey = $request->attributes->get('authenticated_api_key');
 
-        $allowedFields = $project?->integration?->allowed_resource_fields['employees'] ?? [];
+        $allowedFields = $project?->integration?->resourceFields('employees') ?? [];
         $relationsToLoad = $this->resolveEmployeeRelationsToLoad(is_array($allowedFields) ? $allowedFields : []);
 
         $query = Employee::query()->where('employee_code', $employeeCode);
@@ -267,7 +266,7 @@ class ProjectResourceController extends Controller
         $apiKey = $request->attributes->get('authenticated_api_key');
 
         // Deny-by-default: Read project's allowed_resource_fields for this specific resource
-        $allowedFields = $project?->integration?->allowed_resource_fields[$resourceKey] ?? null;
+        $allowedFields = $project?->integration?->resourceFields($resourceKey) ?? null;
 
         if (!is_array($allowedFields) || empty($allowedFields)) {
             return response()->json([
@@ -314,7 +313,7 @@ class ProjectResourceController extends Controller
         $query->orderBy('code', 'asc');
 
         $isPaginated = $request->has('per_page') || $request->has('page');
-        $perPage = max(1, min(100, (int) $request->input('per_page', 25)));
+        $perPage = $this->perPage($request, 25);
 
         if ($isPaginated) {
             $paginator = $query->paginate($perPage);

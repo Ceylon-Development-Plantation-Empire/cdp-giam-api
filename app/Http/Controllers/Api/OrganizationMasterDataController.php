@@ -13,7 +13,6 @@ use App\Models\OrgProvince;
 use App\Models\OrgRegion;
 use App\Models\OrgZone;
 use App\Services\Audit\AuditLoggerService;
-use App\Services\MasterData\MasterDataDistributionService;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -22,7 +21,6 @@ use Illuminate\Support\Facades\DB;
 class OrganizationMasterDataController extends Controller
 {
     public function __construct(
-        protected MasterDataDistributionService $distributionService,
         protected AuditLoggerService $auditLogger
     ) {}
 
@@ -268,19 +266,14 @@ class OrganizationMasterDataController extends Controller
     }
 
     /**
-     * Execute a master-data write + optional distribution inside a single DB transaction.
+     * Execute a master-data write and its audit entry inside a single DB transaction.
+     * Master data stays in GIAM; it is not pushed to projects.
      *
      * @param callable(): array{model: Model, before: ?array<string, mixed>} $writer
      */
-    protected function saveAndDistribute(Request $request, string $entityType, string $operation, callable $writer): array
+    protected function saveRecord(Request $request, string $entityType, string $operation, callable $writer): array
     {
-        $distInput = $request->input('distribution', []);
-        $mode = is_array($distInput) ? (string) ($distInput['mode'] ?? 'none') : 'none';
-        $projectIds = is_array($distInput) && is_array($distInput['project_ids'] ?? null)
-            ? array_map('intval', $distInput['project_ids'])
-            : [];
-
-        return DB::transaction(function () use ($request, $entityType, $operation, $writer, $mode, $projectIds) {
+        return DB::transaction(function () use ($request, $entityType, $operation, $writer) {
             ['model' => $model, 'before' => $before] = $writer();
 
             $this->auditLogger->log(
@@ -293,16 +286,7 @@ class OrganizationMasterDataController extends Controller
                 actorUserId: $request->user()?->id
             );
 
-            $distribution = $this->distributionService->initiateDistribution(
-                entityType: $entityType,
-                record: $model,
-                operation: $operation,
-                actor: $request->user(),
-                mode: $mode,
-                projectIds: $projectIds
-            );
-
-            return array_merge($model->toArray(), ['distribution' => $distribution]);
+            return $model->toArray();
         });
     }
 
@@ -377,7 +361,7 @@ class OrganizationMasterDataController extends Controller
             });
         }
 
-        return response()->json($query->orderBy('name')->paginate($request->input('per_page', 25)));
+        return response()->json($query->orderBy('name')->paginate($this->perPage($request, 25)));
     }
 
     protected function storeEntity(Request $request, string $entityType): JsonResponse
@@ -387,7 +371,7 @@ class OrganizationMasterDataController extends Controller
         $modelClass = $cfg['model'];
         $validated = $this->syncParentIdentifiers($request->validate($cfg['storeRules']), $cfg);
 
-        $payload = $this->saveAndDistribute($request, $entityType, 'create', fn () => [
+        $payload = $this->saveRecord($request, $entityType, 'create', fn () => [
             'model' => $modelClass::create($validated),
             'before' => null,
         ]);
@@ -408,7 +392,7 @@ class OrganizationMasterDataController extends Controller
         );
         $validated = $this->syncParentIdentifiers($request->validate($rules), $cfg);
 
-        $payload = $this->saveAndDistribute($request, $entityType, 'update', function () use ($record, $validated) {
+        $payload = $this->saveRecord($request, $entityType, 'update', function () use ($record, $validated) {
             $before = $record->toArray();
             $record->update($validated);
             return ['model' => $record->fresh(), 'before' => $before];

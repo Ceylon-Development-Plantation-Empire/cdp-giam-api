@@ -36,12 +36,7 @@ class UserProjectAccessController extends Controller
     {
         $user = $this->findUser($userId);
 
-        $perPage = (int) $request->input('per_page', 15);
-        if ($perPage < 1) {
-            $perPage = 15;
-        } elseif ($perPage > 100) {
-            $perPage = 100;
-        }
+        $perPage = $this->perPage($request);
 
         $accesses = UserProjectAccess::with(['project', 'roles'])
             ->where('user_id', $user->id)
@@ -62,7 +57,6 @@ class UserProjectAccessController extends Controller
             user: $user,
             projectId: $request->integer('project_id'),
             roleIds: $request->input('role_ids', []),
-            permissionIds: $request->input('permission_ids', []),
             actor: $request->user(),
             expectedVersion: $request->input('version') !== null ? $request->integer('version') : null
         );
@@ -80,7 +74,7 @@ class UserProjectAccessController extends Controller
     {
         $user = $this->findUser($userId);
 
-        $access = UserProjectAccess::with(['project', 'roles', 'permissions'])
+        $access = UserProjectAccess::with(['project', 'roles'])
             ->where('user_id', $user->id)
             ->where('project_id', $projectId)
             ->firstOrFail();
@@ -105,7 +99,6 @@ class UserProjectAccessController extends Controller
             user: $user,
             projectId: $projectId,
             roleIds: $request->input('role_ids', []),
-            permissionIds: $request->input('permission_ids', []),
             actor: $request->user(),
             expectedVersion: $request->input('version') !== null ? $request->integer('version') : null
         );
