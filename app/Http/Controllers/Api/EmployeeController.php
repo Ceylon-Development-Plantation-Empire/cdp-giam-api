@@ -53,7 +53,7 @@ class EmployeeController extends Controller
             $query->whereDoesntHave('user');
         }
 
-        $perPage = max(1, min(100, $request->integer('per_page', 15)));
+        $perPage = $this->perPage($request);
         $employees = $query->orderBy('created_at', 'desc')
                            ->paginate($perPage);
 

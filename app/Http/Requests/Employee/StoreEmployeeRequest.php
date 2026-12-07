@@ -106,10 +106,8 @@ class StoreEmployeeRequest extends FormRequest
 
             // Multi-Project Access Assignment
             'project_access' => ['nullable', 'array'],
-            'project_access.*.roles' => ['nullable', 'array'],
+            'project_access.*.roles' => ['required', 'array', 'size:1'],
             'project_access.*.roles.*' => ['integer'],
-            'project_access.*.permissions' => ['nullable', 'array'],
-            'project_access.*.permissions.*' => ['integer'],
         ];
     }
 
@@ -199,6 +197,12 @@ class StoreEmployeeRequest extends FormRequest
                 return;
             }
 
+            // Project access needs a login account; without one the rows would be silently dropped.
+            if (! $this->boolean('create_user_account')) {
+                $validator->errors()->add('project_access', 'Project access can only be given together with a new login account.');
+                return;
+            }
+
             foreach ($projectAccess as $projectId => $assignments) {
                 $project = \App\Models\Project::find($projectId);
                 if (! $project) {
@@ -216,20 +220,6 @@ class StoreEmployeeRequest extends FormRequest
                         $validator->errors()->add(
                             "project_access.{$projectId}.roles",
                             "One or more roles do not belong to project [{$project->name}]."
-                        );
-                    }
-                }
-
-                $permIds = $assignments['permissions'] ?? [];
-                if (! empty($permIds) && is_array($permIds)) {
-                    $validPermCount = \App\Models\ProjectPermission::where('project_id', $project->id)
-                        ->whereIn('id', $permIds)
-                        ->count();
-
-                    if ($validPermCount !== count($permIds)) {
-                        $validator->errors()->add(
-                            "project_access.{$projectId}.permissions",
-                            "One or more permissions do not belong to project [{$project->name}]."
                         );
                     }
                 }

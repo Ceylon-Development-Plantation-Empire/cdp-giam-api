@@ -28,7 +28,7 @@ class NewAccountCredentialsMail extends Mailable
         public bool $isReset = false,
         ?CarbonInterface $expiresAt = null
     ) {
-        $this->loginUrl = $loginUrl ?: (rtrim((string) config('app.frontend_url', 'http://localhost:3000'), '/') . '/login');
+        $this->loginUrl = $loginUrl ?: (rtrim((string) config('app.frontend_url'), '/') . '/login');
         $expiry = ($expiresAt ?? $user->temp_password_expires_at ?? now()->addHours(72))
             ->copy()
             ->setTimezone('Asia/Colombo');

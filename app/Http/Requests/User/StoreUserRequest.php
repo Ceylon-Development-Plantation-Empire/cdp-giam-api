@@ -57,6 +57,10 @@ class StoreUserRequest extends FormRequest
             'is_active' => ['sometimes', 'boolean'],
             'roles' => ['required', 'array', 'min:1'],
             'roles.*' => ['required', 'string', Rule::exists('roles', 'name')->where('guard_name', 'web')],
+            // Optional project rows: each row is one project and exactly one of that project's roles.
+            'project_access' => ['nullable', 'array'],
+            'project_access.*.project_id' => ['required', 'integer', 'distinct', 'exists:projects,id'],
+            'project_access.*.role_id' => ['required', 'integer'],
         ];
     }
     
@@ -71,6 +75,9 @@ class StoreUserRequest extends FormRequest
             'roles.required' => 'A valid GIAM internal role must be explicitly selected.',
             'roles.min' => 'A valid GIAM internal role must be explicitly selected.',
             'roles.*.exists' => 'The selected GIAM internal role is invalid or does not exist.',
+            'project_access.*.project_id.required' => 'Select a project.',
+            'project_access.*.project_id.distinct' => 'This project is already listed.',
+            'project_access.*.role_id.required' => 'A project role is required.',
         ];
     }
 
@@ -94,10 +101,22 @@ class StoreUserRequest extends FormRequest
         }
 
         if ($this->input('user_type') === 'admin' && ! $grantAuthorityService->canManageAdminUser($actor, 'USER_CREATE')) {
-            throw new \Symfony\Component\HttpKernel\Exception\HttpException(403, 'Permission denied: USER_CREATE and GIAM_ROLE_MANAGE are required to create admin users.');
+            throw new \App\Exceptions\PrivilegeEscalationException(
+                'Permission denied: USER_CREATE and GIAM_ROLE_MANAGE are required to create admin users.',
+                rule: 'CREATE_ADMIN_WITHOUT_ROLE_MANAGE',
+                actorId: $actor?->id,
+            );
         }
 
         $validator->after(function ($validator) {
+            foreach ((array) $this->input('project_access', []) as $i => $row) {
+                $projectId = $row['project_id'] ?? null;
+                $roleId = $row['role_id'] ?? null;
+                if ($projectId && $roleId && ! \App\Models\ProjectRole::where('id', $roleId)->where('project_id', $projectId)->exists()) {
+                    $validator->errors()->add("project_access.{$i}.role_id", 'This role does not belong to the selected project.');
+                }
+            }
+
             $employeeCode = $this->input('employee_code');
             if ($employeeCode) {
                 $trashed = \App\Models\User::onlyTrashed()->where('employee_code', $employeeCode)->first();

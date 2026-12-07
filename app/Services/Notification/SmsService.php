@@ -60,7 +60,7 @@ class SmsService
             return $cached;
         }
 
-        $baseUrl = rtrim((string) config('sms.dialog.url', 'https://esms.dialog.lk'), '/');
+        $baseUrl = rtrim((string) config('sms.dialog.url'), '/');
         $username = (string) config('sms.dialog.username', '');
         $password = (string) config('sms.dialog.password', '');
 
@@ -87,7 +87,7 @@ class SmsService
     protected function sendViaDialog(string $phone, string $message): array
     {
         $token = $this->getDialogAccessToken();
-        $baseUrl = rtrim((string) config('sms.dialog.url', 'https://esms.dialog.lk'), '/');
+        $baseUrl = rtrim((string) config('sms.dialog.url'), '/');
         $sendUrl = $baseUrl . '/api/v2/sms';
         $mask = (string) config('sms.dialog.mask', 'GIAM');
         $mobile9Digits = substr($phone, 3); // +94762570074 -> 762570074

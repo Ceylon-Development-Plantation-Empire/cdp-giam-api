@@ -17,6 +17,8 @@ class ProcessSyncJobsCommand extends Command
         $limit = (int) $this->option('limit');
         $specificJobId = $this->option('job-id');
 
+        $this->recoverStuckJobs();
+
         $query = SyncJob::with(['project.integration', 'user']);
 
         if ($specificJobId) {
@@ -61,5 +63,27 @@ class ProcessSyncJobsCommand extends Command
         $this->table(['ID', 'Project', 'User', 'Operation', 'Status', 'HTTP Code', 'Attempts'], $results);
 
         return self::SUCCESS;
+    }
+
+    /**
+     * A worker that dies mid-send leaves its job in PROCESSING forever, so a revoke could never
+     * reach the project. One send takes well under a minute (10s HTTP timeout, 60s job timeout),
+     * so anything still PROCESSING after 10 minutes is dead and is handed back to the normal retry.
+     * Re-sending is safe: every operation sets an absolute state on the project side.
+     */
+    protected function recoverStuckJobs(): void
+    {
+        $stuck = fn () => SyncJob::where('status', 'PROCESSING')
+            ->where('updated_at', '<', now()->subMinutes(10));
+        $note = 'Recovered: worker stopped while sending.';
+
+        $failed = $stuck()->whereColumn('attempt_count', '>=', 'max_attempts')
+            ->update(['status' => 'FAILED', 'processed_at' => now(), 'last_error' => $note]);
+        $retried = $stuck()
+            ->update(['status' => 'RETRYING', 'next_retry_at' => now(), 'last_error' => $note]);
+
+        if ($failed + $retried > 0) {
+            $this->warn("Recovered {$retried} stuck sync job(s) for retry, marked {$failed} as FAILED.");
+        }
     }
 }

@@ -288,7 +288,8 @@ class BulkImportController extends Controller
         $allowed = match ($normalized) {
             'users' => $user->hasPermissionTo('USER_CREATE'),
             'employees' => $user->hasPermissionTo('EMPLOYEE_CREATE'),
-            default => $user->hasPermissionTo('EMPLOYEE_CREATE') || $user->hasPermissionTo('USER_CREATE'),
+            // Every other entity is organization master data (branches, departments, territory, ...).
+            default => $user->hasPermissionTo('MASTER_DATA_MANAGE'),
         };
 
         if (! $allowed) {

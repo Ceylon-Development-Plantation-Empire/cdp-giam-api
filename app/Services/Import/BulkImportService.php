@@ -266,10 +266,13 @@ class BulkImportService
             'end_date' => '',
             'joined_at' => '2026-01-01 09:00:00',
             'username' => 'kperera',
-            'password' => 'Password@123',
+            // Left blank on purpose: GIAM then creates a temporary password and sends it to the user.
+            // A sample password here would be copied into real rows and become a known password.
+            'password' => '',
             'user_type' => 'staff',
             'can_login' => '1',
-            'role' => 'Super Admin',
+            // Example role read from the database: the one with the fewest permissions (never a hardcoded name)
+            'role' => (string) (Role::where('guard_name', 'web')->withCount('permissions')->orderBy('permissions_count')->orderBy('id')->value('name') ?? ''),
         ];
 
         $sampleRow = [];
@@ -289,9 +292,10 @@ class BulkImportService
      */
     public function processImportJob(\App\Models\ImportJob $job): array
     {
-        $actor = $job->user ?? User::where('user_type', 'admin')->first() ?? User::first();
+        // The import runs with the authority of the person who started it, never a stand-in account
+        $actor = $job->user;
         if (! $actor) {
-            throw new \RuntimeException('No administrative actor available to execute bulk import job.');
+            throw new \RuntimeException('The account that started this import no longer exists or is deactivated. Start the import again.');
         }
 
         $result = $this->importEntity($job->entity_type, $job->file_path, $actor);
@@ -710,6 +714,10 @@ class BulkImportService
                 $successful++;
             } catch (\Throwable $e) {
                 DB::rollBack();
+                if ($e instanceof \App\Exceptions\PrivilegeEscalationException) {
+                    // After the row's rollback, so the audit row is kept.
+                    $e->audit(['source' => 'bulk_import', 'row' => $rowNumber]);
+                }
                 $failed++;
                 $failedRowsByNumber[$rowNumber] = $item['raw'];
                 $errors[] = [
@@ -1117,10 +1125,20 @@ class BulkImportService
             $existingUser = $preloadedExisting !== null
                 ? ($preloadedExisting[$uValKey] ?? null)
                 : User::where($uniqueKeyField, $filteredData[$uniqueKeyField])->first();
+            if ($existingUser) {
+                // A row for an existing username edits that account: same rule as the user page
+                $this->grantAuthorityService->authorizeUserChange(
+                    $actor, $existingUser, 'USER_UPDATE', ($filteredData['user_type'] ?? null) === 'admin'
+                );
+            }
             $rawPassword = null;
             if (! $existingUser) {
                 $securityService = app(\App\Services\Auth\PasswordSecurityService::class);
                 $isTemp = empty($data['password']);
+                if (! $isTemp) {
+                    // A password given in the file must meet the same policy as the user page
+                    $securityService->enforcePasswordPolicy((string) $data['password']);
+                }
                 $rawPassword = ! $isTemp
                     ? (string) $data['password']
                     : (empty($filteredData['email'])
