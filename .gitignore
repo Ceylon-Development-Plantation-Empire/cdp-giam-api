@@ -32,3 +32,32 @@ Thumbs.db
 *.zip
 *.sql
 /storage/app/private/*
+
+# Dependencies
+/node_modules
+
+# Secrets, keys and certificates
+auth.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Database dumps and local databases
+*.sqlite
+*.dump
+
+# Test caches and outputs
+/.phpunit.cache
+
+# Temporary and backup files
+*.bak
+*.tmp
+*.orig
+*~
+
+# Office documents and archives
+*.docx
+*.pdf
+*.xlsx
+*.tar.gz
