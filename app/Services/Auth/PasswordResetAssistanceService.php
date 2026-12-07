@@ -2,15 +2,12 @@
 
 namespace App\Services\Auth;
 
-use App\Mail\PasswordResetAssistanceMail;
 use App\Models\PasswordResetRequest;
 use App\Models\User;
 use App\Services\Audit\AuditLoggerService;
 use App\Services\Sync\DataProjectionService;
-use Exception;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
-use Illuminate\Support\Facades\Mail;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 
 /**
@@ -107,16 +104,24 @@ class PasswordResetAssistanceService
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            // Generate temporary password satisfying policy
-            $tempPassword = $this->securityService->generateTemporaryPassword();
+            // Generate temporary password (SMS-safe 10-char alphanumeric if no email)
+            $tempPassword = empty($targetUser->email)
+                ? $this->securityService->generateSmsTemporaryPassword()
+                : $this->securityService->generateTemporaryPassword();
 
-            // Update user password hash, set must_change_password = true, preserve self_service_reset_count
+            // Update user password hash, set must_change_password = true, 72h expiry, reset 30-day change quota
             $targetUser->password = Hash::make($tempPassword);
             $targetUser->must_change_password = true;
+            $targetUser->temp_password_expires_at = now()->addHours(72);
+            $targetUser->password_change_count = 0;
+            $targetUser->password_change_window_start = null;
             $targetUser->password_changed_at = now();
             $targetUser->failed_login_attempts = 0;
             $targetUser->lockout_until = null;
             $targetUser->save();
+
+            // The old password is gone: sign the user out everywhere
+            app(\App\Services\Auth\SessionRevocationService::class)->revokeAll($targetUser, 'PASSWORD_RESET_ASSISTANCE_APPROVED', $actor);
 
             // Update request status to APPROVED
             $requestModel->status = 'APPROVED';
@@ -140,8 +145,8 @@ class PasswordResetAssistanceService
         // 1. Dispatch credential verifier (bcrypt hash) sync to active projects
         $this->projectionService->syncCredentialChange($targetUser, $targetUser->password);
 
-        // 2. Dispatch email (synchronous/in-memory only, NO queue/jobs table persistence of plaintext)
-        $this->sendAssistanceEmailSafe($targetUser, $tempPassword);
+        // 2. Deliver temporary password via email (preferred) or SMS
+        $this->securityService->deliverTemporaryPassword($targetUser, $tempPassword, true, $actor);
 
         return $requestModel->fresh(['user', 'reviewer']);
     }
@@ -185,25 +190,5 @@ class PasswordResetAssistanceService
 
             return $requestModel->fresh(['user', 'reviewer']);
         });
-    }
-
-    /**
-     * Safely deliver assistance email without logging plaintext password.
-     */
-    protected function sendAssistanceEmailSafe(User $user, string $tempPassword): void
-    {
-        $frontendUrl = config('app.frontend_url') ?? env('FRONTEND_URL', 'http://localhost:3000');
-        $loginUrl = "{$frontendUrl}/login";
-
-        try {
-            if (config('mail.default') === 'smtp' && empty(config('mail.mailers.smtp.username'))) {
-                // Real Outlook delivery blocked by configuration
-                return;
-            }
-
-            Mail::to($user->email)->send(new PasswordResetAssistanceMail($user, $tempPassword, $loginUrl));
-        } catch (Exception $e) {
-            // Do not log temporary password on mail failure
-        }
     }
 }

@@ -51,7 +51,7 @@ class UrlSecurityValidator
 
         $isProduction = app()->environment('production');
         if (($enforceHttps || $isProduction) && $scheme !== 'https') {
-            $allowHttpDev = config('app.allow_http_integrations', false) || env('ALLOW_HTTP_INTEGRATIONS', false);
+            $allowHttpDev = (bool) config('app.allow_http_integrations', false);
             if (! $allowHttpDev) {
                 return ['valid' => false, 'error' => 'Production integration endpoints must use HTTPS.'];
             }
@@ -74,9 +74,46 @@ class UrlSecurityValidator
                 if (filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
                     return ['valid' => false, 'error' => 'Private and reserved IP addresses are forbidden for production integrations.'];
                 }
+            } else {
+                foreach ($this->resolveHostIps($host) as $resolvedIp) {
+                    if (in_array(strtolower($resolvedIp), self::CLOUD_METADATA_HOSTS, true)
+                        || filter_var($resolvedIp, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false
+                    ) {
+                        return ['valid' => false, 'error' => 'Hostname resolves to a private, reserved, or metadata IP address.'];
+                    }
+                }
             }
         }
 
         return ['valid' => true, 'error' => null];
+    }
+
+    /**
+     * Resolve DNS A/AAAA records for SSRF DNS-rebinding checks.
+     *
+     * @return array<int, string>
+     */
+    protected function resolveHostIps(string $host): array
+    {
+        $ips = [];
+        $records = @dns_get_record($host, DNS_A | DNS_AAAA);
+        if (is_array($records)) {
+            foreach ($records as $record) {
+                if (! empty($record['ip'])) {
+                    $ips[] = $record['ip'];
+                } elseif (! empty($record['ipv6'])) {
+                    $ips[] = $record['ipv6'];
+                }
+            }
+        }
+
+        if ($ips === []) {
+            $fallback = @gethostbynamel($host);
+            if (is_array($fallback)) {
+                $ips = $fallback;
+            }
+        }
+
+        return array_values(array_unique($ips));
     }
 }

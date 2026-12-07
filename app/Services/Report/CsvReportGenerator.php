@@ -7,9 +7,36 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 
 /**
  * Streaming report service writing CSV exports directly to output handles with O(1) memory.
+ * Implements strict CSV formula injection mitigation (OWASP ASVS v5.0 / CWE-1236).
  */
 class CsvReportGenerator
 {
+    /**
+     * Sanitize a CSV cell value against formula injection.
+     * Escapes leading '=', '+', '-', '@', tab, and carriage return characters.
+     */
+    public static function sanitizeCsvValue(mixed $value): mixed
+    {
+        if (! is_string($value)) {
+            return $value;
+        }
+
+        $trimmed = ltrim($value);
+        if ($trimmed !== '' && in_array($trimmed[0], ['=', '+', '-', '@', "\t", "\r"], true)) {
+            return "'" . $value;
+        }
+
+        return $value;
+    }
+
+    /**
+     * Sanitize an entire CSV row of cells.
+     */
+    public static function sanitizeCsvRow(array $row): array
+    {
+        return array_map([self::class, 'sanitizeCsvValue'], $row);
+    }
+
     /**
      * Stream an access report query to CSV format with constant O(1) memory usage.
      *
@@ -45,8 +72,7 @@ class CsvReportGenerator
                 'Project Code',
                 'Project Name',
                 'Access Status',
-                'Roles',
-                'Direct Permissions',
+                'Role',
                 'Assigned At',
             ]);
 
@@ -57,7 +83,7 @@ class CsvReportGenerator
                     $employee = $user?->employee;
                     $project = $access->project;
 
-                    fputcsv($handle, [
+                    $row = [
                         $employee?->employee_code ?? $user?->employee_code ?? 'N/A',
                         $employee?->full_name ?? $user?->name ?? 'N/A',
                         $user?->username ?? 'N/A',
@@ -70,9 +96,10 @@ class CsvReportGenerator
                         $project?->name ?? 'N/A',
                         $access->status,
                         $access->roles->pluck('name')->implode(', '),
-                        $access->permissions->pluck('name')->implode(', '),
                         $access->created_at?->toDateTimeString() ?? 'N/A',
-                    ]);
+                    ];
+
+                    fputcsv($handle, self::sanitizeCsvRow($row));
                 }
             });
 
@@ -112,7 +139,7 @@ class CsvReportGenerator
 
             $query->chunk(250, function ($chunk) use ($handle) {
                 foreach ($chunk as $log) {
-                    fputcsv($handle, [
+                    $row = [
                         $log->id,
                         $log->created_at?->toDateTimeString(),
                         $log->actor?->username ?? 'SYSTEM',
@@ -123,7 +150,9 @@ class CsvReportGenerator
                         $log->status,
                         $log->ip_address,
                         $log->request_id,
-                    ]);
+                    ];
+
+                    fputcsv($handle, self::sanitizeCsvRow($row));
                 }
             });
 

@@ -23,9 +23,7 @@ class ProjectResource extends JsonResource
             'icon_url' => $this->icon_url,
             'status' => $this->status,
             'integration' => new ProjectIntegrationResource($this->whenLoaded('integration')),
-            'modules_count' => $this->whenCounted('modules'),
             'roles_count' => $this->whenCounted('roles'),
-            'permissions_count' => $this->whenCounted('permissions'),
             'created_at' => $this->created_at?->toIso8601String(),
             'updated_at' => $this->updated_at?->toIso8601String(),
         ];

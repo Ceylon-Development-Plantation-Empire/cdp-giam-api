@@ -22,7 +22,11 @@ class DatabaseSeeder extends Seeder
             ProjectRegistrySeeder::class,
         ]);
 
-        // 2. Canonical Development Sample Employee (db-schema.md Section 5.1)
+        // 2. Sample Employee & Demo User (local/testing only; never seed demo credentials in production)
+        if (! app()->environment('local', 'testing')) {
+            return;
+        }
+
         $employee = Employee::updateOrCreate(
             ['employee_code' => 'EMP1001'],
             [

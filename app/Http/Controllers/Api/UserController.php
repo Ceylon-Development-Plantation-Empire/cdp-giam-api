@@ -9,18 +9,21 @@ use App\Http\Requests\User\UpdateUserStatusRequest;
 use App\Http\Resources\UserResource;
 use App\Models\User;
 use App\Services\Audit\AuditLoggerService;
+use App\Services\Auth\PasswordSecurityService;
 use App\Services\Rbac\PermissionGrantAuthorityService;
 use App\Services\User\UserCreationService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
+use Illuminate\Validation\Rule;
 
 class UserController extends Controller
 {
     public function __construct(
         protected UserCreationService $userCreationService,
         protected AuditLoggerService $auditLogger,
-        protected PermissionGrantAuthorityService $grantAuthorityService
+        protected PermissionGrantAuthorityService $grantAuthorityService,
+        protected PasswordSecurityService $securityService
     ) {}
 
     /**
@@ -29,6 +32,11 @@ class UserController extends Controller
     public function index(Request $request): AnonymousResourceCollection
     {
         $query = User::with(['employee', 'roles', 'permissions']);
+
+        // Deactivated (soft-deleted) accounts are listed only when asked for, so they can be reactivated
+        if ($request->boolean('deactivated')) {
+            $query->onlyTrashed();
+        }
 
         if ($search = $request->input('search')) {
             $query->where(function ($q) use ($search) {
@@ -43,6 +51,18 @@ class UserController extends Controller
             $query->where('user_type', $userType);
         }
 
+        // GIAM administrators hold at least one GIAM permission (through a role or directly);
+        // everyone else is a project user. Same rule the portal uses to show the admin menus.
+        $giamAccess = $request->input('giam_access');
+        if (in_array($giamAccess, ['admin', 'project'], true)) {
+            $holdsPermission = function ($q) {
+                $q->whereHas('roles.permissions')->orWhereHas('permissions');
+            };
+            $giamAccess === 'admin'
+                ? $query->where($holdsPermission)
+                : $query->whereNot($holdsPermission);
+        }
+
         if ($request->has('is_active')) {
             $query->where('is_active', $request->boolean('is_active'));
         }
@@ -51,8 +71,9 @@ class UserController extends Controller
             $query->where('can_login', $request->boolean('can_login'));
         }
 
+        $perPage = $this->perPage($request);
         $users = $query->orderBy('created_at', 'desc')
-                       ->paginate($request->integer('per_page', 15));
+                       ->paginate($perPage);
 
         return UserResource::collection($users);
     }
@@ -62,10 +83,10 @@ class UserController extends Controller
      */
     public function store(StoreUserRequest $request): JsonResponse
     {
-        if ($request->input('user_type') === 'admin' && ! $this->grantAuthorityService->canManageAdminUser($request->user())) {
+        if ($request->input('user_type') === 'admin' && ! $this->grantAuthorityService->canManageAdminUser($request->user(), 'USER_CREATE')) {
             return response()->json([
                 'status' => 'error',
-                'message' => 'Only Super Admin may create admin users.',
+                'message' => 'Permission denied: USER_CREATE and GIAM_ROLE_MANAGE are required to create admin users.',
             ], 403);
         }
 
@@ -80,16 +101,26 @@ class UserController extends Controller
     }
 
     /**
+     * Resolve a user by numeric ID or username without MySQL string-to-int coercion.
+     */
+    protected function findUser(int|string $id, array $with = [], bool $withTrashed = false): User
+    {
+        $query = $withTrashed ? User::withTrashed() : User::query();
+        if (! empty($with)) {
+            $query->with($with);
+        }
+
+        return ctype_digit((string) $id)
+            ? $query->where('id', (int) $id)->firstOrFail()
+            : $query->where('username', (string) $id)->firstOrFail();
+    }
+
+    /**
      * Display the specified user.
      */
     public function show(int|string $id): UserResource
     {
-        $user = User::with(['employee', 'roles', 'permissions'])
-            ->where('id', $id)
-            ->orWhere('username', $id)
-            ->firstOrFail();
-
-        return new UserResource($user);
+        return new UserResource($this->findUser($id, ['employee', 'roles', 'permissions']));
     }
 
     /**
@@ -97,16 +128,11 @@ class UserController extends Controller
      */
     public function update(UpdateUserRequest $request, int|string $id): UserResource
     {
-        $user = User::where('id', $id)
-            ->orWhere('username', $id)
-            ->firstOrFail();
+        $user = $this->findUser($id);
 
-        $targetUserType = $request->input('user_type') ?? $user->user_type;
-        $isManagingAdmin = ($user->user_type === 'admin') || ($targetUserType === 'admin');
-
-        if ($isManagingAdmin && ! $this->grantAuthorityService->canManageAdminUser($request->user())) {
-            abort(403, 'Only Super Admin may create or update admin users.');
-        }
+        $this->grantAuthorityService->authorizeUserChange(
+            $request->user(), $user, 'USER_UPDATE', $request->input('user_type') === 'admin'
+        );
 
         $updated = $this->userCreationService->updateUser(
             $user,
@@ -122,24 +148,51 @@ class UserController extends Controller
      */
     public function destroy(Request $request, int|string $id): JsonResponse
     {
-        $user = User::where('id', $id)
-            ->orWhere('username', $id)
-            ->firstOrFail();
+        $user = $this->findUser($id);
+        $this->grantAuthorityService->authorizeUserChange($request->user(), $user, 'USER_DEACTIVATE');
+        $this->grantAuthorityService->validateUserDeactivationLockout($user);
 
         $beforeData = $user->toArray();
-        $user->update(['is_active' => false, 'can_login' => false]);
-        $user->delete();
-        \App\Services\Auth\SimpleJwtService::revokeAllForUser($user->id);
 
-        // Security rule: Explicitly revoke all active project accesses upon deactivation
-        \App\Models\UserProjectAccess::where('user_id', $user->id)
-            ->where('status', 'ACTIVE')
-            ->update([
-                'status' => 'REVOKED',
-                'revoked_by' => $request->user()?->id,
-                'revoked_at' => now(),
-                'revocation_reason' => 'User account deactivated / soft-deleted',
-            ]);
+        \Illuminate\Support\Facades\DB::transaction(function () use ($user, $request) {
+            $user->update(['is_active' => false, 'can_login' => false]);
+            $user->delete();
+            \App\Services\Auth\SimpleJwtService::revokeAllForUser($user->id);
+
+            // Security rule: Explicitly revoke all active project accesses and dispatch downstream outbox sync jobs
+            $activeAccesses = \App\Models\UserProjectAccess::with('project.integration')
+                ->where('user_id', $user->id)
+                ->where('status', 'ACTIVE')
+                ->get();
+
+            foreach ($activeAccesses as $access) {
+                $access->update([
+                    'status' => 'REVOKED',
+                    'revoked_by' => $request->user()?->id,
+                    'revoked_at' => now(),
+                    'revocation_reason' => 'User account deactivated / soft-deleted',
+                ]);
+
+                // Create downstream outbox de-provisioning job
+                $syncJob = \App\Models\SyncJob::create([
+                    'idempotency_key' => (string) \Illuminate\Support\Str::uuid(),
+                    'user_id' => $user->id,
+                    'project_id' => $access->project_id,
+                    'operation' => 'REVOKE_ACCESS',
+                    'payload' => [
+                        'giam_user_id' => $user->id,
+                        'externalRef' => $user->employee_code ?: (string) $user->id,
+                        'username' => $user->username,
+                        'revocation_reason' => 'User account deactivated / soft-deleted',
+                    ],
+                    'status' => 'PENDING',
+                    'attempt_count' => 0,
+                    'max_attempts' => 5,
+                ]);
+
+                \App\Jobs\ExecuteSyncJob::dispatch($syncJob)->afterCommit();
+            }
+        });
 
         $this->auditLogger->log(
             action: 'USER_DEACTIVATED',
@@ -153,7 +206,7 @@ class UserController extends Controller
 
         return response()->json([
             'status' => 'success',
-            'message' => 'User deactivated successfully.',
+            'message' => 'User deactivated successfully and project revocations queued.',
         ]);
     }
 
@@ -162,9 +215,8 @@ class UserController extends Controller
      */
     public function updateStatus(UpdateUserStatusRequest $request, int|string $id): UserResource
     {
-        $user = User::where('id', $id)
-            ->orWhere('username', $id)
-            ->firstOrFail();
+        $user = $this->findUser($id);
+        $this->grantAuthorityService->authorizeUserChange($request->user(), $user, 'USER_DEACTIVATE');
 
         $updated = $this->userCreationService->updateUserStatus(
             $user,
@@ -180,13 +232,62 @@ class UserController extends Controller
      */
     public function resendCredentials(Request $request, int|string $id): JsonResponse
     {
-        $user = User::where('id', $id)
-            ->orWhere('username', $id)
-            ->firstOrFail();
+        $user = $this->findUser($id);
+        $this->grantAuthorityService->authorizeUserChange($request->user(), $user, 'USER_UPDATE');
 
         $result = $this->userCreationService->resendCredentials($user, $request->user());
 
         return response()->json($result);
+    }
+
+    /**
+     * Admin reset password for any user (staff or admin) with required reason and anti-escalation guard.
+     */
+    public function resetPassword(Request $request, int|string $id): JsonResponse
+    {
+        $validated = $request->validate([
+            'reason' => ['required', 'string', 'min:3', 'max:500'],
+        ]);
+
+        $user = $this->findUser($id);
+        $this->grantAuthorityService->validateTargetUserAuthority($request->user(), $user);
+        $this->grantAuthorityService->validateCredentialChangeLockout($user, 'password reset');
+
+        $result = $this->userCreationService->adminResetPassword($user, trim($validated['reason']), $request->user());
+
+        return response()->json($result);
+    }
+
+    /**
+     * Admin change username for any user (staff or admin) with required reason and anti-escalation guard.
+     */
+    public function updateUsername(Request $request, int|string $id): UserResource
+    {
+        $user = $this->findUser($id);
+        $this->grantAuthorityService->validateTargetUserAuthority($request->user(), $user);
+
+        $validated = $request->validate([
+            'username' => [
+                'required',
+                'string',
+                'min:3',
+                'max:50',
+                'regex:/^[A-Za-z0-9._-]+$/',
+                Rule::unique('users', 'username')->ignore($user->id),
+            ],
+            'reason' => ['required', 'string', 'min:3', 'max:500'],
+        ]);
+
+        $this->grantAuthorityService->validateCredentialChangeLockout($user, 'username change');
+
+        $updated = $this->userCreationService->adminChangeUsername(
+            $user,
+            trim($validated['username']),
+            trim($validated['reason']),
+            $request->user()
+        );
+
+        return new UserResource($updated);
     }
 
     /**
@@ -195,12 +296,12 @@ class UserController extends Controller
     public function restore(Request $request, int|string $id): JsonResponse
     {
         return \Illuminate\Support\Facades\DB::transaction(function () use ($request, $id) {
-            $user = User::withTrashed()
-                ->where(function ($q) use ($id) {
-                    $q->where('id', $id)->orWhere('username', $id);
-                })
-                ->lockForUpdate()
-                ->firstOrFail();
+            $query = User::withTrashed()->lockForUpdate();
+            $user = ctype_digit((string) $id)
+                ? $query->where('id', (int) $id)->firstOrFail()
+                : $query->where('username', (string) $id)->firstOrFail();
+
+            $this->grantAuthorityService->authorizeUserChange($request->user(), $user, 'USER_DEACTIVATE');
 
             if (! $user->trashed()) {
                 return response()->json([

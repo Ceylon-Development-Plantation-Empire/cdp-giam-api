@@ -138,6 +138,22 @@ class GiamRbacSeeder extends Seeder
                     'description' => 'Permissions related to viewing and managing internal GIAM roles and privileges',
                 ]
             ),
+            'MASTER_DATA_MGMT' => GiamPermissionGroup::updateOrCreate(
+                ['code' => 'MASTER_DATA_MGMT'],
+                [
+                    'module_id' => $modules['USER_EMPLOYEE_MGMT']->id,
+                    'name' => 'Organization Master Data',
+                    'description' => 'Permissions for branches, departments, designations, groups and territory data',
+                ]
+            ),
+            'SYSTEM_MGMT' => GiamPermissionGroup::updateOrCreate(
+                ['code' => 'SYSTEM_MGMT'],
+                [
+                    'module_id' => $modules['GIAM_RBAC']->id,
+                    'name' => 'System Maintenance',
+                    'description' => 'Permissions for system maintenance tasks such as database backups',
+                ]
+            ),
         ];
 
         // 3. GIAM Permissions Matrix (linked to Permission Groups)
@@ -152,10 +168,13 @@ class GiamRbacSeeder extends Seeder
                 ['name' => 'USER_CREATE', 'description' => 'Create central GIAM login accounts'],
                 ['name' => 'USER_UPDATE', 'description' => 'Update existing user accounts and credentials'],
                 ['name' => 'USER_DEACTIVATE', 'description' => 'Deactivate user login accounts'],
+                ['name' => 'USER_PASSWORD_RESET', 'description' => 'Reset user passwords by generating and delivering a temporary password'],
+                ['name' => 'USER_USERNAME_UPDATE', 'description' => 'Change user login usernames with audit trail'],
             ],
             'PROJECT_MGMT' => [
                 ['name' => 'PROJECT_VIEW', 'description' => 'View project registry and integration details'],
                 ['name' => 'PROJECT_MANAGE', 'description' => 'Register and configure connected projects'],
+                ['name' => 'PROJECT_CONNECTOR_MANAGE', 'description' => 'Set up, test and change the project database connector used to link existing project users'],
             ],
             'ACCESS_MGMT' => [
                 ['name' => 'ACCESS_VIEW', 'description' => 'View assigned project roles and permissions'],
@@ -173,6 +192,12 @@ class GiamRbacSeeder extends Seeder
                 ['name' => 'GIAM_ROLE_VIEW', 'description' => 'View GIAM internal roles, modules, and permissions'],
                 ['name' => 'GIAM_ROLE_MANAGE', 'description' => 'Manage GIAM internal roles and permission assignments'],
             ],
+            'MASTER_DATA_MGMT' => [
+                ['name' => 'MASTER_DATA_MANAGE', 'description' => 'Create, edit and delete organization master data (branches, departments, territory, ...) and bulk upload it'],
+            ],
+            'SYSTEM_MGMT' => [
+                ['name' => 'DATABASE_BACKUP', 'description' => 'Download a full GIAM database backup (SQL export)'],
+            ],
         ];
 
         foreach ($permissionsByGroup as $groupCode => $perms) {
@@ -189,40 +214,25 @@ class GiamRbacSeeder extends Seeder
         }
 
         // 4. GIAM Roles Configuration
+        // Super Admin always holds every permission. No other role is given permissions here:
+        // Admin, HR and Staff are created empty when missing, and an existing role is never
+        // overwritten, so changes made in the RBAC screen survive a re-seed.
         $superAdminRole = Role::updateOrCreate(
             ['name' => 'Super Admin', 'guard_name' => 'web'],
             ['description' => 'Unrestricted access to all GIAM internal capabilities and administrative modules', 'is_system_reserved' => true]
         );
         $superAdminRole->syncPermissions(Permission::all());
 
-        $adminRole = Role::updateOrCreate(
-            ['name' => 'Admin', 'guard_name' => 'web'],
-            ['description' => 'Administrator with user lifecycle, project access, and reporting capabilities', 'is_system_reserved' => true]
-        );
-        $adminRole->syncPermissions([
-            'EMPLOYEE_VIEW', 'EMPLOYEE_CREATE', 'EMPLOYEE_UPDATE',
-            'USER_VIEW', 'USER_CREATE', 'USER_UPDATE',
-            'PROJECT_VIEW',
-            'ACCESS_VIEW', 'ACCESS_ASSIGN',
-            'REPORT_VIEW', 'REPORT_EXPORT',
-            'AUDIT_VIEW',
-            'GIAM_ROLE_VIEW',
-        ]);
-
-        $hrRole = Role::updateOrCreate(
-            ['name' => 'HR', 'guard_name' => 'web'],
-            ['description' => 'Human Resources personnel responsible for employee master data onboarding and business access requests', 'is_system_reserved' => true]
-        );
-        $hrRole->syncPermissions([
-            'EMPLOYEE_VIEW', 'EMPLOYEE_CREATE', 'EMPLOYEE_UPDATE',
-            'USER_VIEW',
-            'REPORT_VIEW',
-        ]);
-
-        Role::updateOrCreate(
-            ['name' => 'Staff', 'guard_name' => 'web'],
-            ['description' => 'Standard organization staff user with project launchpad access only', 'is_system_reserved' => true]
-        );
-        // Staff has no GIAM administrative permissions
+        $defaultRoles = [
+            'Admin' => 'Administrator with user lifecycle, project access, and reporting capabilities',
+            'HR' => 'Human Resources personnel responsible for employee master data onboarding and business access requests',
+            'Staff' => 'Standard organization staff user with project launchpad access only',
+        ];
+        foreach ($defaultRoles as $name => $description) {
+            Role::firstOrCreate(
+                ['name' => $name, 'guard_name' => 'web'],
+                ['description' => $description, 'is_system_reserved' => true]
+            );
+        }
     }
 }

@@ -41,16 +41,7 @@ class UserProjectAccessResource extends JsonResource
                 'name' => $r->name,
                 'description' => $r->description,
             ])->values()->all(),
-            'direct_permissions' => $this->permissions->map(fn ($p) => [
-                'id' => $p->id,
-                'external_permission_id' => $p->external_permission_id,
-                'code' => $p->code,
-                'name' => $p->name,
-                'is_granted' => (bool) ($p->pivot->is_granted ?? true),
-                'assigned_at' => $p->pivot->assigned_at ? (is_string($p->pivot->assigned_at) ? $p->pivot->assigned_at : $p->pivot->assigned_at->toIso8601String()) : null,
-            ])->values()->all(),
             'assigned_roles_count' => $this->roles->count(),
-            'direct_permission_overrides_count' => $this->permissions->count(),
             'created_at' => $this->created_at?->toIso8601String(),
             'updated_at' => $this->updated_at?->toIso8601String(),
         ];

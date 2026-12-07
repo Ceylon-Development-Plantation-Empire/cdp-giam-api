@@ -7,7 +7,9 @@ use App\Models\UserProjectAccess;
 use App\Services\Audit\AuditLoggerService;
 use App\Services\Integration\ProjectClientFactory;
 use Exception;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 
 /**
@@ -98,6 +100,41 @@ class ProvisioningSyncWorker
             return true;
         }
 
+        // No role in a project = no access: never provision or update a role-less access downstream.
+        // Revoke/deactivate still go through so access can always be removed.
+        if ($currentAccess && $currentAccess->status !== 'REVOKED'
+            && in_array($syncJob->operation, ['CREATE_USER', 'ASSIGN_ACCESS', 'UPDATE_USER', 'SYNC_CREDENTIAL'])
+            && ! $currentAccess->roles()->exists()) {
+            $syncJob->update([
+                'status' => 'SUCCESS',
+                'last_error' => 'Skipped: No project role assigned (needs role).',
+                'processed_at' => now(),
+            ]);
+            return true;
+        }
+
+        if ($syncJob->operation === 'SYNC_CREDENTIAL' && ! ($integration->allow_giam_passwords ?? false)) {
+            $syncJob->update([
+                'status' => 'SUCCESS',
+                'last_error' => 'Skipped: Project allow_giam_passwords is disabled.',
+                'processed_at' => now(),
+            ]);
+            return true;
+        }
+
+        // Jobs queued before this rule could carry only a "locked" flag (temporary password phase).
+        // Projects need a real password hash, so such jobs are closed without calling the project.
+        if ($syncJob->operation === 'SYNC_CREDENTIAL'
+            && empty($syncJob->payload['password_verifier_encrypted'])
+            && empty($syncJob->payload['password_verifier'])) {
+            $syncJob->update([
+                'status' => 'SUCCESS',
+                'last_error' => 'Skipped: Temporary passwords are never sent to projects.',
+                'processed_at' => now(),
+            ]);
+            return true;
+        }
+
 
         // Resolve endpoint URI
         $hasNamespace = str_ends_with(rtrim($integration->api_base_url, '/'), '/api/giam/integration');
@@ -108,11 +145,23 @@ class ProvisioningSyncWorker
             'UPDATE_USER' => "{$prefix}/users/{$externalRef}",
             'ASSIGN_ACCESS' => "{$prefix}/users/{$externalRef}/access",
             'REVOKE_ACCESS' => "{$prefix}/users/{$externalRef}",
+            'DEACTIVATE_USER', 'REACTIVATE_USER' => "{$prefix}/users/{$externalRef}/status",
+            'SYNC_CREDENTIAL' => "{$prefix}/users/{$externalRef}/credential",
             default => "{$prefix}/users/{$externalRef}",
         };
 
+        // Identity operations send only the fixed minimal field set. This also cleans jobs
+        // queued before the payload was minimized (they may still hold HR / personal data).
+        $jobPayload = (array) $syncJob->payload;
+        if (in_array($syncJob->operation, ['CREATE_USER', 'ASSIGN_ACCESS', 'UPDATE_USER'], true)) {
+            $jobPayload = array_intersect_key(
+                $jobPayload,
+                array_flip([...DataProjectionService::IDENTITY_FIELDS, 'roles'])
+            );
+        }
+
         // Attach idempotency key to payload for downstream deduplication
-        $outboundPayload = array_merge($syncJob->payload, [
+        $outboundPayload = array_merge($jobPayload, [
             'idempotencyKey' => $syncJob->idempotency_key,
         ]);
 
@@ -122,6 +171,17 @@ class ProvisioningSyncWorker
         $errorMessage = null;
 
         try {
+            // Decrypt authenticated credential payload on-the-fly immediately before outbound TLS transmission
+            if (isset($outboundPayload['password_verifier_encrypted'])) {
+                try {
+                    $outboundPayload['password_verifier'] = Crypt::decryptString($outboundPayload['password_verifier_encrypted']);
+                    unset($outboundPayload['password_verifier_encrypted']);
+                } catch (\Throwable $e) {
+                    Log::critical("Decryption failed for sync_job [{$syncJob->id}]: " . $e->getMessage());
+                    throw new Exception('Credential payload decryption failed: unauthenticated or corrupted cipher.');
+                }
+            }
+
             $client = $this->clientFactory->make($project, timeoutSeconds: 10)
                 ->withHeaders([
                     'X-GIAM-Idempotency-Key' => $syncJob->idempotency_key,
@@ -132,6 +192,8 @@ class ProvisioningSyncWorker
                 'UPDATE_USER' => $client->put($endpoint, $outboundPayload),
                 'ASSIGN_ACCESS' => $client->patch($endpoint, $outboundPayload),
                 'REVOKE_ACCESS' => $client->delete($endpoint, $outboundPayload),
+                'DEACTIVATE_USER', 'REACTIVATE_USER' => $client->post($endpoint, $outboundPayload),
+                'SYNC_CREDENTIAL' => $client->put($endpoint, $outboundPayload),
                 default => throw new Exception("Unsupported operation [{$syncJob->operation}]"),
             };
 
@@ -139,8 +201,18 @@ class ProvisioningSyncWorker
             $responseBody = Str::limit($response->body(), 2000, '');
 
             if ($response->successful()) {
+                // Sensitive credential redaction: purge verifier and encrypted ciphertext from durable outbox payload upon verified delivery
+                $cleanPayload = $syncJob->payload;
+                if (is_array($cleanPayload)) {
+                    unset($cleanPayload['password_verifier']);
+                    if (isset($cleanPayload['password_verifier_encrypted'])) {
+                        $cleanPayload['password_verifier_encrypted'] = '[REDACTED_POST_SYNC]';
+                    }
+                }
+
                 $syncJob->update([
                     'status' => 'SUCCESS',
+                    'payload' => $cleanPayload,
                     'http_status_code' => $statusCode,
                     'response_body' => $responseBody,
                     'last_error' => null,
@@ -162,17 +234,59 @@ class ProvisioningSyncWorker
                     } elseif ($syncJob->operation === 'REVOKE_ACCESS') {
                         $access->status = 'REVOKED';
                         $access->save();
+                    } elseif ($syncJob->operation === 'DEACTIVATE_USER') {
+                        if (isset($syncJob->payload['is_active']) && ! $syncJob->payload['is_active']) {
+                            $access->status = 'SUSPENDED';
+                            $access->save();
+                        }
                     }
                 }
 
-                // Securely push bcrypt verifier to dedicated credential endpoint upon CREATE_USER or ASSIGN_ACCESS
-                if (in_array($syncJob->operation, ['CREATE_USER', 'ASSIGN_ACCESS']) && $user && ! empty($user->password)) {
+                // Push the user's own (bcrypt) password after CREATE_USER / ASSIGN_ACCESS when the project
+                // accepts GIAM passwords. A temporary password is never sent: until the user sets their
+                // own password in GIAM, the project keeps its current password for them.
+                if (in_array($syncJob->operation, ['CREATE_USER', 'ASSIGN_ACCESS']) && $user
+                    && ($integration->allow_giam_passwords ?? false)
+                    && ! DataProjectionService::isTemporaryPassword($user)
+                    && DataProjectionService::isPushableVerifier($user->password)) {
+                    $credPayload = [
+                        'credential_version' => $user->credential_version ?? 1,
+                        'password_verifier' => $user->password,
+                    ];
+
+                    $credFailedReason = null;
                     try {
-                        $client->put("{$prefix}/users/{$user->id}/credential", [
-                            'password_verifier' => $user->password,
-                        ]);
+                        $credResponse = $client->put("{$prefix}/users/{$externalRef}/credential", $credPayload);
+                        if (! $credResponse->successful()) {
+                            $credFailedReason = "HTTP {$credResponse->status()}: " . Str::limit($credResponse->body(), 500, '');
+                        }
                     } catch (\Exception $e) {
-                        \Illuminate\Support\Facades\Log::warning("Initial credential push deferred for user {$user->id}: " . $e->getMessage());
+                        $credFailedReason = $e->getMessage();
+                    }
+
+                    if ($credFailedReason !== null) {
+                        Log::warning("Initial credential push failed for user {$user->id}, queuing SYNC_CREDENTIAL retry: {$credFailedReason}");
+                        $retryPayload = [
+                            'giam_user_id' => $user->id,
+                            'externalRef' => $externalRef,
+                            'username' => $user->username,
+                            'credential_version' => $user->credential_version ?? 1,
+                            'password_verifier_encrypted' => Crypt::encryptString($user->password),
+                        ];
+
+                        $retryJob = SyncJob::create([
+                            'idempotency_key' => (string) Str::uuid(),
+                            'user_id' => $user->id,
+                            'project_id' => $project->id,
+                            'operation' => 'SYNC_CREDENTIAL',
+                            'payload' => $retryPayload,
+                            'status' => 'RETRYING',
+                            'attempt_count' => 1,
+                            'max_attempts' => 5,
+                            'last_error' => $credFailedReason,
+                            'next_retry_at' => now()->addMinute(),
+                        ]);
+                        \App\Jobs\ExecuteSyncJob::dispatch($retryJob)->delay(now()->addMinute())->afterCommit();
                     }
                 }
 
@@ -198,6 +312,13 @@ class ProvisioningSyncWorker
             $errorMessage = "Downstream API responded with HTTP {$statusCode}: {$responseBody}";
         } catch (Exception $e) {
             $errorMessage = $e->getMessage();
+        }
+
+        // 409 on create = the project already has this person as a local user. When the project
+        // has a database connector, link that row to the GIAM user and retry straight away.
+        if ($statusCode === 409 && $syncJob->operation === 'CREATE_USER' && $user
+            && $this->autoLinkExistingProjectUser($syncJob, $project, $user)) {
+            return false;
         }
 
         // Handle Failure & Stated Exponential Backoff: 1m, 5m, 15m, 1h, then FAILED
@@ -245,5 +366,52 @@ class ProvisioningSyncWorker
         );
 
         return false;
+    }
+
+    /**
+     * Link the matching, not-yet-linked project user (employee code, email, then username)
+     * to the GIAM user and schedule an immediate retry. Returns false when nothing was linked.
+     */
+    protected function autoLinkExistingProjectUser(SyncJob $syncJob, \App\Models\Project $project, \App\Models\User $user): bool
+    {
+        $config = \App\Models\ProjectConnectorConfig::where('project_id', $project->id)->where('is_enabled', true)->first();
+        if (! $config) {
+            return false;
+        }
+
+        try {
+            $linker = app(\App\Services\Connectors\ProjectUserLinkService::class);
+            $row = $linker->findProjectUserFor($project, $user);
+            // Only a row with no GIAM id yet. An already-linked row means the 409 has another cause.
+            if (! $row || $row['giam_user_id'] !== null) {
+                return false;
+            }
+            $linker->connectorFor($project)->linkUser($row['local_id'], $user->id);
+        } catch (\Throwable $e) {
+            Log::warning("Auto-link failed for sync_job [{$syncJob->id}]: " . $e->getMessage());
+
+            return false;
+        }
+
+        $syncJob->update([
+            'status' => 'RETRYING',
+            'last_error' => 'Linked existing project user; retrying.',
+            'next_retry_at' => now(),
+        ]);
+
+        $this->auditLogger->log(
+            action: 'PROJECT_USER_AUTO_LINKED',
+            entityType: 'SyncJob',
+            entityId: (string) $syncJob->id,
+            beforeData: null,
+            afterData: ['user_id' => $user->id, 'project_local_user_id' => (string) $row['local_id']],
+            status: 'SUCCESS',
+            projectId: $project->id,
+            actorUserId: null
+        );
+
+        \App\Jobs\ExecuteSyncJob::dispatch($syncJob)->afterCommit();
+
+        return true;
     }
 }

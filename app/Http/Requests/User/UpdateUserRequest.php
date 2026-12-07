@@ -44,9 +44,9 @@ class UpdateUserRequest extends FormRequest
             'version' => ['required', 'integer'], // Optimistic locking
             'username' => ['sometimes', 'required', 'string', 'max:100', Rule::unique('users')->ignore($userId)],
             'name' => ['sometimes', 'required', 'string', 'max:255'],
-            'email' => ['sometimes', 'required', 'email', 'max:255', Rule::unique('users')->ignore($userId)],
+            'email' => ['sometimes', 'nullable', 'email', 'max:255', Rule::unique('users')->ignore($userId)],
             'password' => ['nullable', 'string', 'min:8'],
-            'user_type' => ['sometimes', 'required', Rule::in(['staff', 'admin'])],
+            'user_type' => ['sometimes', 'required', Rule::in(\App\Support\CoreValidationRules::USER_TYPES)],
             'employee_code' => [
                 'sometimes',
                 'nullable',
@@ -114,6 +114,17 @@ class UpdateUserRequest extends FormRequest
                         'employee_code',
                         "A soft-deleted account already exists with employee code '{$employeeCode}'. Restore the existing account (ID {$trashed->id}) to preserve identity continuity and audit history."
                     );
+                }
+            }
+
+            $effectiveEmail = $this->has('email') ? trim((string) $this->input('email')) : trim((string) $user->email);
+            if ($newUserType === 'admin' && $effectiveEmail === '') {
+                $validator->errors()->add('email', 'Email is required for admin users.');
+            } elseif ($newUserType === 'staff' && $effectiveEmail === '') {
+                $empCode = $this->input('employee_code', $user->employee_code);
+                $empPhone = $empCode ? \App\Models\Employee::where('employee_code', $empCode)->value('phone_primary') : null;
+                if (trim((string) $empPhone) === '') {
+                    $validator->errors()->add('email', 'Either user email or linked employee phone_primary is required for staff users.');
                 }
             }
         });

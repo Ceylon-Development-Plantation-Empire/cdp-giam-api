@@ -93,22 +93,20 @@ class UserCreationService
                     throw new HttpException(403, 'Forbidden: You do not have permission to create user login accounts.');
                 }
 
-                $roles = $data['roles'] ?? [];
-                if (empty($roles)) {
-                    throw new HttpException(422, 'A valid GIAM internal role must be explicitly selected.');
-                }
-
-                $targetRoles = Role::whereIn('name', $roles)->where('guard_name', 'web')->with('permissions')->get();
-                if ($targetRoles->count() !== count($roles)) {
-                    throw new HttpException(422, 'One or more selected GIAM internal roles are invalid or do not exist.');
-                }
-
-                $this->grantAuthorityService->validateRoleAssignment($actor, $targetRoles);
-
-                $rawPassword = $data['password'] ?? $this->securityService->generateTemporaryPassword();
                 $userType = $data['user_type'] ?? 'staff';
+                // Same rules as the Add User page: admin accounts need role-management authority
+                $this->assertMayCreateUserType($userType, $actor);
+                $roles = $this->grantableRoles($data['roles'] ?? [], $actor);
+
+                if (! empty($data['password'])) {
+                    $this->securityService->enforcePasswordPolicy((string) $data['password']);
+                }
+                $rawPassword = $data['password'] ?? (! empty($employee->email)
+                    ? $this->securityService->generateTemporaryPassword()
+                    : $this->securityService->generateSmsTemporaryPassword());
 
                 $user = User::create([
+                    'employee_id' => $employee->id,
                     'employee_code' => $employee->employee_code,
                     'name' => $employee->full_name,
                     'username' => $data['username'] ?? strtolower($employee->employee_code),
@@ -118,6 +116,7 @@ class UserCreationService
                     'is_active' => $employee->is_active ?? true,
                     'can_login' => $data['can_login'] ?? true,
                     'must_change_password' => true,
+                    'temp_password_expires_at' => now()->addHours(72),
                     'password_changed_at' => now(),
                 ]);
 
@@ -143,17 +142,13 @@ class UserCreationService
                     }
 
                     foreach ($data['project_access'] as $projectId => $assignments) {
-                        $roleIds = $assignments['roles'] ?? [];
-                        $permIds = $assignments['permissions'] ?? [];
-                        if (! empty($roleIds) || ! empty($permIds)) {
-                            $this->projectAccessService->assignAccess(
-                                user: $user,
-                                projectId: (int) $projectId,
-                                roleIds: $roleIds,
-                                permissionIds: $permIds,
-                                actor: $actor ?? $user
-                            );
-                        }
+                        // Every listed project needs exactly one role; assignAccess rejects a missing role (422).
+                        $this->projectAccessService->assignAccess(
+                            user: $user,
+                            projectId: (int) $projectId,
+                            roleIds: $assignments['roles'] ?? [],
+                            actor: $actor ?? $user
+                        );
                     }
                 }
             }
@@ -161,9 +156,13 @@ class UserCreationService
             return $employee->load('user');
         });
 
-        // After DB transaction commits: Deliver credential email safely outside transaction boundary
+        // After DB transaction commits: Deliver temporary password via email (preferred) or SMS
         if ($createdUser && $createdUserPassword) {
-            $this->sendNewAccountEmailSafe($createdUser, $createdUserPassword, $actor);
+            if ($createdUser->must_change_password) {
+                $this->securityService->deliverTemporaryPassword($createdUser, $createdUserPassword, false, $actor);
+            } elseif (! empty($createdUser->email)) {
+                $this->sendNewAccountEmailSafe($createdUser, $createdUserPassword, $actor);
+            }
         }
 
         return $employee;
@@ -182,6 +181,7 @@ class UserCreationService
     public function updateEmployee(Employee $employee, array $data, ?User $actor = null): Employee
     {
         return DB::transaction(function () use ($employee, $data, $actor) {
+            $employee = Employee::whereKey($employee->id)->lockForUpdate()->firstOrFail();
             $beforeData = $employee->toArray();
 
             // Check version explicitly before update to ensure lock
@@ -196,12 +196,17 @@ class UserCreationService
                 throw new HttpException(422, 'The employee code is immutable and cannot be changed.');
             }
 
-            $updateData = collect($data)->except(['employee_code', 'version'])->filter(fn ($v) => $v !== null)->toArray();
+            // Edits here are copied onto the linked login account, so guard that account like the user page does
+            $linkedUser = $employee->user;
+            if ($linkedUser) {
+                $this->grantAuthorityService->authorizeUserChange($actor, $linkedUser, 'USER_UPDATE');
+            }
+
+            $updateData = collect($data)->except(['employee_code', 'version'])->toArray();
             $employee->fill($updateData);
             $employee->save();
 
             // Synchronize common fields to linked user if one exists
-            $linkedUser = $employee->user;
             if ($linkedUser) {
                 $userUpdates = [];
                 if (isset($data['full_name']) && $data['full_name'] !== $linkedUser->name) {
@@ -256,42 +261,47 @@ class UserCreationService
     public function createUser(array $data, ?User $actor = null): User
     {
         $userType = $data['user_type'] ?? 'staff';
-
-        // Admin creation is restricted strictly to Super Admin
-        if ($userType === 'admin' && ! $this->grantAuthorityService->canManageAdminUser($actor)) {
-            throw new HttpException(403, 'Only Super Admin may create admin users.');
-        }
+        $this->assertMayCreateUserType($userType, $actor);
 
         $rawPassword = $data['password'] ?? null;
+        if ($userType === 'admin' && array_key_exists('send_credentials', $data)) {
+            $sendCredentials = (bool) $data['send_credentials'];
+            if (! $sendCredentials && empty($rawPassword)) {
+                throw new HttpException(422, 'Manual password is required when temporary password email delivery is disabled.');
+            }
+            if ($sendCredentials && ! empty($rawPassword)) {
+                throw new HttpException(422, 'Manual password cannot be provided when temporary password email delivery is selected.');
+            }
+        }
+
         $isTemporaryPassword = false;
         if (empty($rawPassword)) {
-            $rawPassword = $this->securityService->generateTemporaryPassword();
+            $rawPassword = empty($data['email'])
+                ? $this->securityService->generateSmsTemporaryPassword()
+                : $this->securityService->generateTemporaryPassword();
             $isTemporaryPassword = true;
+        } else {
+            $this->securityService->enforcePasswordPolicy((string) $rawPassword);
         }
 
         $user = DB::transaction(function () use ($data, $actor, $rawPassword, $isTemporaryPassword, $userType) {
-            $roles = $data['roles'] ?? [];
-            if (empty($roles)) {
-                throw new HttpException(422, 'A valid GIAM internal role must be explicitly selected.');
-            }
+            $roles = $this->grantableRoles($data['roles'] ?? [], $actor);
 
-            $targetRoles = Role::whereIn('name', $roles)->where('guard_name', 'web')->with('permissions')->get();
-            if ($targetRoles->count() !== count($roles)) {
-                throw new HttpException(422, 'One or more selected GIAM internal roles are invalid or do not exist.');
-            }
-
-            $this->grantAuthorityService->validateRoleAssignment($actor, $targetRoles);
+            $employeeCode = $userType === 'admin' ? null : ($data['employee_code'] ?? null);
+            $employeeId = $employeeCode ? Employee::where('employee_code', $employeeCode)->value('id') : null;
 
             $user = User::create([
-                'employee_code' => $userType === 'admin' ? null : ($data['employee_code'] ?? null),
+                'employee_id' => $employeeId,
+                'employee_code' => $employeeCode,
                 'name' => $data['name'],
                 'username' => $data['username'],
-                'email' => $data['email'],
+                'email' => ! empty($data['email']) ? $data['email'] : null,
                 'password' => Hash::make($rawPassword),
                 'user_type' => $userType,
                 'is_active' => $data['is_active'] ?? true,
                 'can_login' => $data['can_login'] ?? true,
-                'must_change_password' => $isTemporaryPassword || ! empty($data['must_change_password']),
+                'must_change_password' => true,
+                'temp_password_expires_at' => $isTemporaryPassword ? now()->addHours(72) : null,
                 'password_changed_at' => now(),
             ]);
 
@@ -309,24 +319,73 @@ class UserCreationService
                 actorUserId: $actor?->id
             );
 
+            // Project rows (project + one role each) are saved in the same transaction:
+            // if any row fails, the account is not created either.
+            $projectRows = $data['project_access'] ?? [];
+            if (! empty($projectRows)) {
+                if (! $actor || ! $actor->hasPermissionTo('ACCESS_ASSIGN', 'web')) {
+                    throw new HttpException(403, 'Forbidden: You do not have permission to assign project access.');
+                }
+                foreach ($projectRows as $row) {
+                    $this->projectAccessService->assignAccess(
+                        user: $user,
+                        projectId: (int) $row['project_id'],
+                        roleIds: [(int) $row['role_id']],
+                        actor: $actor
+                    );
+                }
+            }
+
             return $user->load(['employee', 'roles', 'permissions']);
         });
 
-        // After commit: Send notification without persisting plaintext password into queue
-        $this->sendNewAccountEmailSafe($user, $rawPassword, $actor);
+        // After commit: Deliver temporary password via email (preferred) or SMS only when GIAM generated it.
+        if ($isTemporaryPassword && $rawPassword) {
+            $this->securityService->deliverTemporaryPassword($user, $rawPassword, false, $actor);
+        }
 
         return $user;
     }
 
-    public function sendNewAccountEmailSafeExternal(User $user, string $rawPassword, ?User $actor = null): bool
+    /**
+     * Admin accounts may only be created by someone who can also manage GIAM roles.
+     */
+    protected function assertMayCreateUserType(string $userType, ?User $actor): void
     {
-        return $this->sendNewAccountEmailSafe($user, $rawPassword, $actor);
+        if ($userType === 'admin' && ! $this->grantAuthorityService->canManageAdminUser($actor, 'USER_CREATE')) {
+            throw new \App\Exceptions\PrivilegeEscalationException(
+                'Permission denied: USER_CREATE and GIAM_ROLE_MANAGE are required to create admin users.',
+                rule: 'CREATE_ADMIN_WITHOUT_ROLE_MANAGE',
+                actorId: $actor?->id,
+            );
+        }
+    }
+
+    /**
+     * The chosen GIAM role names, checked to exist and to be within the actor's authority.
+     *
+     * @param array<int, string> $roles
+     * @return array<int, string>
+     */
+    protected function grantableRoles(array $roles, ?User $actor): array
+    {
+        if (empty($roles)) {
+            throw new HttpException(422, 'A valid GIAM internal role must be explicitly selected.');
+        }
+
+        $targetRoles = Role::whereIn('name', $roles)->where('guard_name', 'web')->with('permissions')->get();
+        if ($targetRoles->count() !== count($roles)) {
+            throw new HttpException(422, 'One or more selected GIAM internal roles are invalid or do not exist.');
+        }
+
+        $this->grantAuthorityService->validateRoleAssignment($actor, $targetRoles);
+
+        return $roles;
     }
 
     protected function sendNewAccountEmailSafe(User $user, string $rawPassword, ?User $actor = null): bool
     {
-        $frontendUrl = config('app.frontend_url') ?? env('FRONTEND_URL', 'http://localhost:3000');
-        $loginUrl = rtrim($frontendUrl, '/') . '/login';
+        $loginUrl = rtrim((string) config('app.frontend_url'), '/') . '/login';
 
         try {
             $defaultMailer = config('mail.default');
@@ -407,13 +466,16 @@ class UserCreationService
             throw new HttpException(422, 'Cannot resend credentials for an inactive or disabled user.');
         }
 
-        // Generate a fresh cryptographically secure temporary password
-        $newTempPassword = $this->securityService->generateTemporaryPassword();
+        // Generate a fresh cryptographically secure temporary password (SMS-safe if no email)
+        $newTempPassword = empty($user->email)
+            ? $this->securityService->generateSmsTemporaryPassword()
+            : $this->securityService->generateTemporaryPassword();
 
         // Atomically update password hash, force password change, invalidate previous credentials
         DB::transaction(function () use ($user, $newTempPassword, $actor) {
             $user->password = Hash::make($newTempPassword);
             $user->must_change_password = true;
+            $user->temp_password_expires_at = now()->addHours(72);
             $user->password_changed_at = now();
             $user->failed_login_attempts = 0;
             $user->lockout_until = null;
@@ -429,28 +491,33 @@ class UserCreationService
                     'username' => $user->username,
                     'email' => $user->email,
                     'must_change_password' => true,
+                    'temp_password_expires_at' => $user->temp_password_expires_at?->toIso8601String(),
                 ],
                 status: 'SUCCESS',
                 actorUserId: $actor?->id
             );
 
-            // Invalidate all active JWT tokens for user across all instances
-            \App\Services\Auth\SimpleJwtService::revokeAllForUser($user->id);
+            // Sign the user out everywhere (JWTs, web sessions, remember-me)
+            app(\App\Services\Auth\SessionRevocationService::class)->revokeAll($user, 'CREDENTIALS_REGENERATED', $actor);
         });
 
         // External side effects outside DB transaction boundary
         // 1. Synchronize credential change to Centrix / active projects
         $this->dataProjectionService->syncCredentialChange($user, $user->password);
 
-        // 2. Dispatch credentials mail to user's official email
-        $mailSent = $this->sendNewAccountEmailSafe($user, $newTempPassword, $actor);
+        // 2. Dispatch credentials via email (preferred) or SMS fallback
+        $channel = $this->securityService->deliverTemporaryPassword($user, $newTempPassword, true, $actor);
+        $delivery = $user->credential_delivery ?? ['status' => 'submitted', 'channel' => $channel];
+        $delivered = ($delivery['status'] ?? null) === 'submitted';
 
         return [
             'status' => 'success',
-            'message' => $mailSent
-                ? 'New temporary credentials generated and dispatched to the user\'s official email address.'
-                : 'New temporary credentials generated, but email delivery encountered an issue. Please verify mail transport logs.',
-            'mail_submitted' => $mailSent,
+            'message' => $delivery['message'] ?? ($delivered
+                ? "New temporary credentials generated and dispatched via {$channel}."
+                : 'New temporary credentials generated, but delivery encountered an issue.'),
+            'channel' => $channel,
+            'mail_submitted' => $channel === 'email' && $delivered,
+            'credential_delivery' => $delivery,
         ];
     }
 
@@ -467,14 +534,11 @@ class UserCreationService
     public function updateUser(User $user, array $data, ?User $actor = null): User
     {
         $targetUserType = $data['user_type'] ?? $user->user_type;
-        $isManagingAdmin = ($user->user_type === 'admin') || ($targetUserType === 'admin');
-
-        // Admin management / conversion is strictly restricted to Super Admin
-        if ($isManagingAdmin && ! $this->grantAuthorityService->canManageAdminUser($actor)) {
-            throw new HttpException(403, 'Only Super Admin may create or update admin users.');
-        }
+        $this->grantAuthorityService->authorizeUserChange($actor, $user, 'USER_UPDATE', $targetUserType === 'admin');
 
         return DB::transaction(function () use ($user, $data, $actor, $targetUserType) {
+            // Pessimistic row lock to serialize concurrent updates and activations
+            $user = User::where('id', $user->id)->lockForUpdate()->firstOrFail();
             $beforeData = $user->toArray();
 
             // Optimistic lock check
@@ -575,8 +639,14 @@ class UserCreationService
                 $user->syncRoles($data['roles']);
             }
 
-            $fillable = collect($data)->except(['roles', 'version', 'employee_code', 'user_type'])->filter(fn ($v) => $v !== null)->toArray();
+            $emailChanged = isset($data['email']) && strtolower(trim((string) $data['email'])) !== strtolower(trim((string) $user->email));
+
+            $fillable = collect($data)->except(['roles', 'version', 'employee_code', 'user_type'])->toArray();
+            if (array_key_exists('password', $fillable) && $fillable['password'] === null) {
+                unset($fillable['password']);
+            }
             if (isset($fillable['password'])) {
+                $this->securityService->enforcePasswordPolicy((string) $fillable['password']);
                 $fillable['password'] = Hash::make($fillable['password']);
                 $fillable['password_changed_at'] = now();
             }
@@ -610,13 +680,19 @@ class UserCreationService
                 actorUserId: $actor?->id
             );
 
-            // Revoke active JWTs if permissions, roles, or password were changed
-            if (isset($data['roles']) || isset($fillable['password'])) {
+            // A new password signs the user out everywhere; a role change re-issues JWTs only
+            if (isset($fillable['password'])) {
+                app(\App\Services\Auth\SessionRevocationService::class)->revokeAll($user, 'PASSWORD_SET_BY_ADMIN', $actor);
+            } elseif (isset($data['roles'])) {
                 \App\Services\Auth\SimpleJwtService::revokeAllForUser($user->id);
             }
 
             // Trigger downstream update sync for active project accesses
-            $this->syncActiveProjects($user->fresh());
+            $freshUser = $user->fresh();
+            $this->syncActiveProjects($freshUser);
+            if (isset($fillable['password'])) {
+                $this->dataProjectionService->syncCredentialChange($freshUser, $freshUser->password);
+            }
 
             return $user->fresh(['employee', 'roles', 'permissions']);
         });
@@ -632,7 +708,7 @@ class UserCreationService
      */
     public function syncActiveProjects(User $user): void
     {
-        $activeAccesses = \App\Models\UserProjectAccess::with(['project.integration', 'roles', 'permissions'])
+        $activeAccesses = \App\Models\UserProjectAccess::with(['project.integration', 'roles'])
             ->where('user_id', $user->id)
             ->where('status', 'ACTIVE')
             ->get();
@@ -646,8 +722,7 @@ class UserCreationService
             $projectedPayload = $this->dataProjectionService->project(
                 user: $user,
                 project: $project,
-                roleIds: $access->roles->pluck('id')->toArray(),
-                permissionIds: $access->permissions->pluck('id')->toArray()
+                roleIds: $access->roles->pluck('id')->toArray()
             );
 
             $syncJob = \App\Models\SyncJob::create([
@@ -692,6 +767,10 @@ class UserCreationService
             if (array_key_exists('can_login', $data)) {
                 $user->can_login = (bool) $data['can_login'];
             }
+            $this->grantAuthorityService->authorizeUserChange($actor, $user, 'USER_DEACTIVATE');
+            if (! $user->is_active || ! $user->can_login) {
+                $this->grantAuthorityService->validateUserDeactivationLockout($user);
+            }
             $user->save();
 
             $action = (! $user->is_active || ! $user->can_login) ? 'USER_DEACTIVATED' : 'USER_UPDATED';
@@ -710,7 +789,151 @@ class UserCreationService
                 actorUserId: $actor?->id
             );
 
-            // Propagate status change to connected downstream projects with ACTIVE access
+            // Asynchronously propagate status change to connected downstream projects via Transactional Outbox
+            $activeAccesses = \App\Models\UserProjectAccess::with('project.integration')
+                ->where('user_id', $user->id)
+                ->whereIn('status', ['ACTIVE', 'SUSPENDED'])
+                ->get();
+
+            $isDeactivation = (! $user->is_active || ! $user->can_login);
+            $wasDisabled = ! ($beforeData['is_active'] ?? true) || ! ($beforeData['can_login'] ?? true);
+            // Enabled again: projects must flip their own active flag via the status endpoint.
+            $isReactivation = ! $isDeactivation && $wasDisabled;
+
+            foreach ($activeAccesses as $access) {
+                $project = $access->project;
+                if (! $project || ! $project->integration) {
+                    continue;
+                }
+
+                // If user is deactivated, mark access record as SUSPENDED
+                if ($isDeactivation && $access->status === 'ACTIVE') {
+                    $access->status = 'SUSPENDED';
+                    $access->save();
+                } elseif (! $isDeactivation && $access->status === 'SUSPENDED') {
+                    $access->status = 'ACTIVE';
+                    $access->save();
+                }
+
+                $payload = ($isDeactivation || $isReactivation)
+                    ? [
+                        'giam_user_id' => $user->id,
+                        'externalRef' => $user->employee_code ?: (string) $user->id,
+                        'username' => $user->username,
+                        'is_active' => (bool) $user->is_active,
+                        'can_login' => (bool) $user->can_login,
+                    ]
+                    : $this->dataProjectionService->project(
+                        $user,
+                        $project,
+                        $access->roles()->pluck('project_roles.id')->all()
+                    );
+
+                $syncJob = \App\Models\SyncJob::create([
+                    'idempotency_key' => (string) \Illuminate\Support\Str::uuid(),
+                    'user_id' => $user->id,
+                    'project_id' => $project->id,
+                    'operation' => $isDeactivation ? 'DEACTIVATE_USER' : ($isReactivation ? 'REACTIVATE_USER' : 'UPDATE_USER'),
+                    'payload' => $payload,
+                    'status' => 'PENDING',
+                    'attempt_count' => 0,
+                    'max_attempts' => 5,
+                ]);
+
+                \App\Jobs\ExecuteSyncJob::dispatch($syncJob)->afterCommit();
+            }
+
+            return $user->fresh(['employee', 'roles', 'permissions']);
+        });
+    }
+
+    /**
+     * Admin-initiated password reset for any user (staff or admin):
+     * generates a temp password, sets 72h expiry, resets 30-day voluntary change quota,
+     * revokes all DB sessions & JWTs, locks password in allow_giam_passwords projects,
+     * and delivers via email/SMS.
+     *
+     * @return array<string, mixed>
+     */
+    public function adminResetPassword(User $user, string $reason, User $actor): array
+    {
+        if (! $user->is_active || ! $user->can_login) {
+            throw new HttpException(422, 'Cannot reset password for an inactive or disabled user.');
+        }
+
+        $newTempPassword = empty($user->email)
+            ? $this->securityService->generateSmsTemporaryPassword()
+            : $this->securityService->generateTemporaryPassword();
+
+        DB::transaction(function () use ($user, $newTempPassword, $reason, $actor) {
+            $user->password = Hash::make($newTempPassword);
+            $user->must_change_password = true;
+            $user->temp_password_expires_at = now()->addHours(72);
+            $user->password_change_count = 0;
+            $user->password_change_window_start = null;
+            $user->password_changed_at = now();
+            $user->failed_login_attempts = 0;
+            $user->lockout_until = null;
+            $user->save();
+
+            app(\App\Services\Auth\SessionRevocationService::class)->revokeAll($user, 'PASSWORD_ADMIN_RESET', $actor);
+
+            $this->auditLogger->log(
+                action: 'USER_PASSWORD_ADMIN_RESET',
+                entityType: 'User',
+                entityId: (string) $user->id,
+                beforeData: null,
+                afterData: [
+                    'target_user_id' => $user->id,
+                    'target_username' => $user->username,
+                    'reason' => $reason,
+                    'expires_at' => $user->temp_password_expires_at?->toIso8601String(),
+                ],
+                status: 'SUCCESS',
+                actorUserId: $actor->id
+            );
+        });
+
+        $this->dataProjectionService->syncCredentialChange($user, $user->password);
+        $channel = $this->securityService->deliverTemporaryPassword($user, $newTempPassword, true, $actor);
+        $delivery = $user->credential_delivery ?? ['status' => 'submitted', 'channel' => $channel];
+
+        return [
+            'status' => 'success',
+            'message' => 'Password reset completed. Temporary credentials have been dispatched.',
+            'delivery' => $delivery,
+            'delivered' => ($delivery['status'] ?? null) === 'submitted',
+        ];
+    }
+
+    /**
+     * Admin-initiated username change for any user (staff or admin):
+     * updates username, revokes all DB sessions & JWTs, audits before/after/reason,
+     * and queues UPDATE_USER sync to active projects.
+     */
+    public function adminChangeUsername(User $user, string $newUsername, string $reason, User $actor): User
+    {
+        if ($user->username === $newUsername) {
+            throw new HttpException(422, 'New username must be different from the current username.');
+        }
+
+        return DB::transaction(function () use ($user, $newUsername, $reason, $actor) {
+            $beforeUsername = $user->username;
+            $user->username = $newUsername;
+            $user->save();
+
+            app(\App\Services\Auth\SessionRevocationService::class)->revokeAll($user, 'USERNAME_CHANGED', $actor);
+
+            $this->auditLogger->log(
+                action: 'USER_USERNAME_CHANGED',
+                entityType: 'User',
+                entityId: (string) $user->id,
+                beforeData: ['username' => $beforeUsername],
+                afterData: ['username' => $newUsername, 'reason' => $reason],
+                status: 'SUCCESS',
+                actorUserId: $actor->id
+            );
+
             $activeAccesses = \App\Models\UserProjectAccess::with('project.integration')
                 ->where('user_id', $user->id)
                 ->where('status', 'ACTIVE')
@@ -722,19 +945,24 @@ class UserCreationService
                     continue;
                 }
 
-                try {
-                    $client = $this->clientFactory->make($project, timeoutSeconds: 3);
-                    $integration = $project->integration;
-                    $hasNamespace = str_ends_with(rtrim($integration->api_base_url, '/'), '/api/giam/integration');
-                    $prefix = $hasNamespace ? '' : '/api/giam/integration';
+                $payload = $this->dataProjectionService->project(
+                    $user,
+                    $project,
+                    $access->roles()->pluck('project_roles.id')->all()
+                );
 
-                    $client->post("{$prefix}/users/{$user->id}/status", [
-                        'is_active' => (bool) $user->is_active,
-                        'can_login' => (bool) $user->can_login,
-                    ]);
-                } catch (\Exception $e) {
-                    \Illuminate\Support\Facades\Log::warning("Downstream status sync deferred for project [{$project->code}]: {$e->getMessage()}");
-                }
+                $syncJob = \App\Models\SyncJob::create([
+                    'idempotency_key' => (string) Str::uuid(),
+                    'user_id' => $user->id,
+                    'project_id' => $project->id,
+                    'operation' => 'UPDATE_USER',
+                    'payload' => $payload,
+                    'status' => 'PENDING',
+                    'attempt_count' => 0,
+                    'max_attempts' => 5,
+                ]);
+
+                \App\Jobs\ExecuteSyncJob::dispatch($syncJob)->afterCommit();
             }
 
             return $user->fresh(['employee', 'roles', 'permissions']);

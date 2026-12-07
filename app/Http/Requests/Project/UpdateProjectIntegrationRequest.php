@@ -66,9 +66,8 @@ class UpdateProjectIntegrationRequest extends FormRequest
                     }
                 },
             ],
-            'allowed_user_fields' => ['sometimes', 'required', 'array'],
-            'allowed_user_fields.*' => ['string', Rule::in(\App\Models\ProjectIntegration::VALID_PROJECTION_FIELDS)],
             'sync_enabled' => ['sometimes', 'boolean'],
+            'allow_giam_passwords' => ['sometimes', 'boolean'],
             'sso_enabled' => ['sometimes', 'boolean'],
         ];
     }
@@ -81,7 +80,6 @@ class UpdateProjectIntegrationRequest extends FormRequest
     public function messages(): array
     {
         return [
-            'allowed_user_fields.*.in' => 'Field :input is not a permitted projection field.',
         ];
     }
 }

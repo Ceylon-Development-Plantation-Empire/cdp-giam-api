@@ -17,18 +17,18 @@ use App\Services\Audit\AuditLoggerService;
 use App\Services\Rbac\PermissionGrantAuthorityService;
 use App\Services\User\UserCreationService;
 use Carbon\Carbon;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
-use Illuminate\Support\Facades\Validator;
-use Illuminate\Support\Str;
-use Illuminate\Validation\Rule;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 
 /**
- * Enterprise Bulk Ingestion Service supporting all Vector & GIAM canonical master entities:
- * Countries, Provinces, Zones, Regions, Groups, Branches, Departments, Designations, Employees, Users.
- * Dual-Key aware: accepts both surrogate _id and natural _code headers with zero data loss.
+ * Standardized Bulk Ingestion Service aligned with Vector (cdp-inventory-api-main).
+ *
+ * Uses Vector's CSV template headers, *_code foreign-key resolution, preprocessing,
+ * per-row transactions, and updateOrCreate semantics, while preserving GIAM's
+ * ImportJob tracking, audit logging, and error-report CSVs.
  */
 class BulkImportService
 {
@@ -39,1036 +39,1228 @@ class BulkImportService
     ) {}
 
     /**
-     * Get CSV template headers for a specified entity.
+     * Get configuration for all importable tables using Vector *_code identifiers.
      *
-     * @param string $entity
+     * @return array<string, array<string, mixed>>
+     */
+    public function getImportableConfig(): array
+    {
+        return [
+            'countries' => [
+                'model' => OrgCountry::class,
+                'audit_entity' => 'OrgCountry',
+                'audit_action' => 'COUNTRIES_BULK_IMPORTED',
+                'unique_key' => 'code',
+                'fillable' => ['name', 'code', 'description', 'is_active'],
+            ],
+            'provinces' => [
+                'model' => OrgProvince::class,
+                'audit_entity' => 'OrgProvince',
+                'audit_action' => 'PROVINCES_BULK_IMPORTED',
+                'unique_key' => 'code',
+                'dependencies' => [
+                    'country_id' => ['model' => OrgCountry::class, 'foreign_key' => 'country_id', 'code_column' => 'country_code', 'parent_code_attr' => 'code', 'required' => true],
+                ],
+                'fillable' => ['country_id', 'name', 'code', 'is_active'],
+            ],
+            'zonals' => [
+                'model' => OrgZone::class,
+                'audit_entity' => 'OrgZone',
+                'audit_action' => 'ZONES_BULK_IMPORTED',
+                'unique_key' => 'code',
+                'dependencies' => [
+                    'province_id' => ['model' => OrgProvince::class, 'foreign_key' => 'province_id', 'code_column' => 'province_code', 'parent_code_attr' => 'code', 'required' => true],
+                ],
+                'fillable' => ['province_id', 'name', 'code', 'is_active'],
+            ],
+            'regions' => [
+                'model' => OrgRegion::class,
+                'audit_entity' => 'OrgRegion',
+                'audit_action' => 'REGIONS_BULK_IMPORTED',
+                'unique_key' => 'code',
+                'dependencies' => [
+                    'zonal_id' => ['model' => OrgZone::class, 'foreign_key' => 'zonal_id', 'code_column' => 'zonal_code', 'parent_code_attr' => 'code', 'required' => true],
+                ],
+                'fillable' => ['zonal_id', 'name', 'code', 'is_active'],
+            ],
+            'groups' => [
+                'model' => OrgGroup::class,
+                'audit_entity' => 'OrgGroup',
+                'audit_action' => 'GROUPS_BULK_IMPORTED',
+                'unique_key' => 'code',
+                'fillable' => ['name', 'code', 'description', 'is_active'],
+            ],
+            'branches' => [
+                'model' => OrgBranch::class,
+                'audit_entity' => 'OrgBranch',
+                'audit_action' => 'BRANCHES_BULK_IMPORTED',
+                'unique_key' => 'code',
+                'dependencies' => [
+                    'province_id' => ['model' => OrgProvince::class, 'foreign_key' => 'province_id', 'code_column' => 'province_code', 'parent_code_attr' => 'code', 'required' => false],
+                    'zone_id' => ['model' => OrgZone::class, 'foreign_key' => 'zone_id', 'code_column' => 'zonal_code', 'alias_code' => 'zone_code', 'parent_code_attr' => 'code', 'required' => false],
+                    'region_id' => ['model' => OrgRegion::class, 'foreign_key' => 'region_id', 'code_column' => 'region_code', 'parent_code_attr' => 'code', 'required' => true],
+                    'group_id' => ['model' => OrgGroup::class, 'foreign_key' => 'group_id', 'code_column' => 'group_code', 'parent_code_attr' => 'code', 'required' => false],
+                ],
+                'fillable' => [
+                    'name', 'code', 'group_id', 'address_line1', 'address_line2', 'city', 'postal_code',
+                    'zone_id', 'region_id', 'province_id', 'phone_primary', 'phone_secondary', 'email',
+                    'fax', 'opening_date', 'branch_type', 'latitude', 'longitude', 'is_active', 'is_head_office',
+                ],
+            ],
+            'departments' => [
+                'model' => OrgDepartment::class,
+                'audit_entity' => 'OrgDepartment',
+                'audit_action' => 'DEPARTMENTS_BULK_IMPORTED',
+                'unique_key' => 'code',
+                'dependencies' => [
+                    'head_id' => ['model' => Employee::class, 'foreign_key' => 'head_id', 'code_column' => 'head_code', 'parent_code_attr' => 'employee_code', 'required' => false],
+                ],
+                'fillable' => ['name', 'code', 'description', 'head_id', 'is_active'],
+            ],
+            'designations' => [
+                'model' => OrgDesignation::class,
+                'audit_entity' => 'OrgDesignation',
+                'audit_action' => 'DESIGNATIONS_BULK_IMPORTED',
+                'unique_key' => 'code',
+                'dependencies' => [
+                    'department_id' => ['model' => OrgDepartment::class, 'foreign_key' => 'department_id', 'code_column' => 'department_code', 'parent_code_attr' => 'code', 'required' => true],
+                ],
+                'fillable' => ['name', 'code', 'department_id', 'level', 'order_weight', 'is_top_level', 'description', 'is_active'],
+            ],
+            'employees' => [
+                'model' => Employee::class,
+                'audit_entity' => 'Employee',
+                'audit_action' => 'EMPLOYEES_BULK_IMPORTED',
+                'unique_key' => 'employee_code',
+                'dependencies' => [
+                    'province_id' => ['model' => OrgProvince::class, 'foreign_key' => 'province_id', 'code_column' => 'province_code', 'parent_code_attr' => 'code', 'required' => false],
+                    'zonal_id' => ['model' => OrgZone::class, 'foreign_key' => 'zonal_id', 'code_column' => 'zonal_code', 'parent_code_attr' => 'code', 'required' => false],
+                    'region_id' => ['model' => OrgRegion::class, 'foreign_key' => 'region_id', 'code_column' => 'region_code', 'parent_code_attr' => 'code', 'required' => false],
+                    'branch_id' => ['model' => OrgBranch::class, 'foreign_key' => 'branch_id', 'code_column' => 'branch_code', 'parent_code_attr' => 'code', 'required' => false],
+                    'department_id' => ['model' => OrgDepartment::class, 'foreign_key' => 'department_id', 'code_column' => 'department_code', 'parent_code_attr' => 'code', 'required' => false],
+                    'designation_id' => ['model' => OrgDesignation::class, 'foreign_key' => 'designation_id', 'code_column' => 'designation_code', 'parent_code_attr' => 'code', 'required' => true],
+                    'reporting_manager_id' => ['model' => Employee::class, 'foreign_key' => 'reporting_manager_id', 'code_column' => 'reporting_manager_code', 'parent_code_attr' => 'employee_code', 'required' => false],
+                ],
+                'fillable' => [
+                    'f_name', 'l_name', 'full_name', 'name_with_initials', 'employee_code',
+                    'reporting_manager_id', 'province_id', 'region_id', 'zonal_id', 'branch_id',
+                    'department_id', 'designation_id', 'employee_type', 'id_type', 'id_number',
+                    'date_of_birth', 'email', 'phone', 'address_line_1', 'city', 'state', 'country',
+                    'postal_code', 'phone_primary', 'phone_secondary', 'have_whatsapp', 'whatsapp_number',
+                    'start_date', 'end_date', 'joined_at', 'is_active',
+                ],
+            ],
+            'users' => [
+                'model' => User::class,
+                'audit_entity' => 'User',
+                'audit_action' => 'USERS_BULK_IMPORTED',
+                'unique_key' => 'username',
+                'dependencies' => [
+                    'employee_id' => ['model' => Employee::class, 'foreign_key' => 'employee_id', 'code_column' => 'employee_code', 'parent_code_attr' => 'employee_code', 'required' => false],
+                ],
+                'special_fields' => ['role'],
+                'fillable' => ['name', 'username', 'email', 'user_type', 'employee_id', 'is_active', 'can_login'],
+            ],
+        ];
+    }
+
+    /**
+     * Normalize entity alias (e.g., zones -> zonals).
+     */
+    protected function normalizeEntityKey(string $entity): string
+    {
+        $key = strtolower(trim($entity));
+
+        return $key === 'zones' ? 'zonals' : $key;
+    }
+
+    /**
+     * Get CSV template headers for a specified entity (Vector exact order).
+     *
      * @return list<string>
      */
     public function getTemplateHeaders(string $entity): array
     {
-        return match (strtolower($entity)) {
-            'countries' => ['name', 'code'],
-            'provinces' => ['country_id', 'name', 'code', 'is_active'],
-            'zonals', 'zones' => ['province_id', 'name', 'code', 'is_active'],
-            'regions' => ['zonal_id', 'name', 'code', 'is_active'],
-            'groups' => ['name', 'code', 'description', 'is_active'],
-            'branches' => [
-                'name', 'code', 'group_id', 'address_line1', 'address_line2',
-                'city', 'postal_code', 'zone_id', 'region_id', 'province_id',
-                'phone_primary', 'phone_secondary', 'email', 'fax',
-                'opening_date', 'branch_type', 'latitude', 'longitude',
-                'is_active', 'is_head_office',
-            ],
-            'departments' => ['name', 'code', 'description', 'head_id', 'is_active'],
-            'designations' => ['name', 'code', 'department_id', 'level', 'order_weight', 'description', 'is_active'],
-            'employees' => $this->getEmployeeTemplateHeaders(),
-            'users' => $this->getUserTemplateHeaders(),
-            default => throw new HttpException(404, "Unknown entity: {$entity}"),
-        };
+        return $this->getTemplateData($entity)['headers'];
     }
 
-    public function getEmployeeTemplateHeaders(): array
+    /**
+     * Get template data (filename, headers, and sample row) matching Vector exactly.
+     *
+     * @return array{filename: string, headers: list<string>, sample: list<string>}
+     */
+    public function getTemplateData(string $entity): array
     {
+        $table = $this->normalizeEntityKey($entity);
+        $configs = $this->getImportableConfig();
+
+        if (! isset($configs[$table])) {
+            throw new HttpException(404, "Unknown entity: {$entity}");
+        }
+
+        $config = $configs[$table];
+        $fkToCode = [];
+        foreach (($config['dependencies'] ?? []) as $fk => $dep) {
+            if (! empty($dep['code_column'])) {
+                $fkToCode[$fk] = $dep['code_column'];
+            }
+        }
+        $headers = array_map(fn ($col) => $fkToCode[$col] ?? $col, $config['fillable']);
+        if (isset($config['special_fields'])) {
+            $headers = array_merge($headers, $config['special_fields']);
+        }
+        if (! in_array($config['unique_key'], $headers, true)) {
+            $headers[] = $config['unique_key'];
+        }
+        $headers = array_values(array_unique($headers));
+
+        $sampleData = [
+            'name' => 'Sample Name',
+            'code' => 'CODE001',
+            'description' => 'Sample description.',
+            'is_active' => '1',
+            'country_id' => '1',
+            'province_id' => '1',
+            'zonal_id' => '1',
+            'zone_id' => '1',
+            'region_id' => '1',
+            'group_id' => '1',
+            'branch_id' => '1',
+            'department_id' => '1',
+            'designation_id' => '1',
+            'head_id' => '1',
+            'reporting_manager_id' => '1',
+            'employee_id' => '1',
+            'level' => 'senior',
+            'order_weight' => '30',
+            'is_top_level' => '0',
+            'address_line1' => '123 Galle Road',
+            'address_line2' => 'Level 4',
+            'address_line_1' => '123 Galle Road',
+            'city' => 'Colombo',
+            'state' => 'Western Province',
+            'country' => 'Sri Lanka',
+            'postal_code' => '00300',
+            'phone_primary' => '+94771234567',
+            'phone_secondary' => '+94777654321',
+            'phone' => '+94112345678',
+            'whatsapp_number' => '+94771234567',
+            'have_whatsapp' => '1',
+            'email' => 'sample.user@cdp.lk',
+            'fax' => '+94112345679',
+            'opening_date' => '2026-01-15',
+            'branch_type' => 'main',
+            'latitude' => '6.9271',
+            'longitude' => '79.8612',
+            'is_head_office' => '0',
+            'f_name' => 'Kasun',
+            'l_name' => 'Perera',
+            'full_name' => 'Kasun Perera',
+            'name_with_initials' => 'K. Perera',
+            'employee_code' => 'EMP001',
+            'employee_type' => 'permanent',
+            'id_type' => 'nic',
+            'id_number' => '199012345678',
+            'date_of_birth' => '1990-05-20',
+            'start_date' => '2026-01-01',
+            'end_date' => '',
+            'joined_at' => '2026-01-01 09:00:00',
+            'username' => 'kperera',
+            // Left blank on purpose: GIAM then creates a temporary password and sends it to the user.
+            // A sample password here would be copied into real rows and become a known password.
+            'password' => '',
+            'user_type' => 'staff',
+            'can_login' => '1',
+            // Example role read from the database: the one with the fewest permissions (never a hardcoded name)
+            'role' => (string) (Role::where('guard_name', 'web')->withCount('permissions')->orderBy('permissions_count')->orderBy('id')->value('name') ?? ''),
+        ];
+
+        $sampleRow = [];
+        foreach ($headers as $header) {
+            $sampleRow[] = $sampleData[$header] ?? '1';
+        }
+
         return [
-            'employee_code',
-            'f_name',
-            'l_name',
-            'full_name',
-            'name_with_initials',
-            'employee_type',
-            'id_type',
-            'id_number',
-            'date_of_birth',
-            'email',
-            'phone',
-            'address_line_1',
-            'city',
-            'country',
-            'phone_primary',
-            'province_code',
-            'zonal_code',
-            'region_code',
-            'department_code',
-            'designation_code',
-            'start_date',
+            'filename' => "{$table}_import_template.csv",
+            'headers' => $headers,
+            'sample' => $sampleRow,
         ];
     }
 
-    public function getUserTemplateHeaders(): array
+    /**
+     * Process an asynchronous or tracked persistent ImportJob.
+     */
+    public function processImportJob(\App\Models\ImportJob $job): array
     {
-        return [
-            'employee_code',
-            'name',
-            'username',
-            'email',
-            'user_type',
-            'is_active',
-            'can_login',
-            'role',
+        // The import runs with the authority of the person who started it, never a stand-in account
+        $actor = $job->user;
+        if (! $actor) {
+            throw new \RuntimeException('The account that started this import no longer exists or is deactivated. Start the import again.');
+        }
+
+        $result = $this->importEntity($job->entity_type, $job->file_path, $actor);
+
+        $successful = $result['summary']['successful'] ?? $result['successful'] ?? 0;
+        $failed = $result['summary']['failed'] ?? $result['failed'] ?? 0;
+        $total = $result['summary']['total'] ?? $result['total_rows'] ?? ($successful + $failed);
+        $allErrors = $result['all_errors'] ?? $result['errors'] ?? [];
+        $parsedRowsByNumber = $result['parsed_rows'] ?? [];
+
+        $hasErrorReport = false;
+        if (! empty($allErrors)) {
+            $reportPath = $this->generateErrorReportCsv($job->uuid, $job->entity_type, $parsedRowsByNumber, $allErrors);
+            $hasErrorReport = $reportPath !== null;
+        }
+
+        $job->update([
+            'total_rows' => $total,
+            'processed_rows' => $successful + $failed,
+            'successful_rows' => $successful,
+            'failed_rows' => $failed,
+            'errors' => $result['errors'] ?? [],
+        ]);
+
+        unset($result['all_errors'], $result['parsed_rows']);
+        $result['has_error_report'] = $hasErrorReport;
+        if ($hasErrorReport) {
+            $result['error_report_url'] = url("/api/v1/bulk-import/jobs/{$job->uuid}/error-report");
+        }
+
+        return $result;
+    }
+
+    /**
+     * Universal router to import any master entity using Vector's exact row-by-row engine.
+     */
+    public function importEntity(string $entity, UploadedFile|string $file, User $actor): array
+    {
+        $this->validateFile($file);
+        $table = $this->normalizeEntityKey($entity);
+        $configs = $this->getImportableConfig();
+
+        if (! isset($configs[$table])) {
+            throw new HttpException(404, "Unknown import entity: {$entity}");
+        }
+
+        $config = $configs[$table];
+
+        // R3: Enforce strict upload order — reject child upload if required parent table is empty
+        $requiredParents = [
+            'provinces' => [OrgCountry::class, 'countries'],
+            'zonals' => [OrgProvince::class, 'provinces'],
+            'regions' => [OrgZone::class, 'zones'],
+            'branches' => [OrgRegion::class, 'regions'],
+            'designations' => [OrgDepartment::class, 'departments'],
+            'employees' => [OrgDesignation::class, 'designations'],
         ];
-    }
-
-    /**
-     * Universal router to import any master entity.
-     */
-    public function importEntity(string $entity, UploadedFile $file, User $actor): array
-    {
-        return match (strtolower($entity)) {
-            'countries' => $this->importCountries($file, $actor),
-            'provinces' => $this->importProvinces($file, $actor),
-            'zonals', 'zones' => $this->importZones($file, $actor),
-            'regions' => $this->importRegions($file, $actor),
-            'groups' => $this->importGroups($file, $actor),
-            'branches' => $this->importBranches($file, $actor),
-            'departments' => $this->importDepartments($file, $actor),
-            'designations' => $this->importDesignations($file, $actor),
-            'employees' => $this->importEmployees($file, $actor),
-            'users' => $this->importUsers($file, $actor),
-            default => throw new HttpException(404, "Unknown import entity: {$entity}"),
-        };
-    }
-
-    /**
-     * 1. Import Countries
-     */
-    public function importCountries(UploadedFile $file, User $actor): array
-    {
-        $this->validateFile($file);
-        $rows = $this->parseCsv($file);
-
-        $successful = 0;
-        $failed = 0;
-        $errors = [];
-
-        foreach ($rows as $index => $data) {
-            $rowNum = $index + 2;
-            $code = strtoupper(trim($data['code'] ?? ''));
-            $name = trim($data['name'] ?? '');
-
-            if (empty($code) || empty($name)) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => 'Country code and name are required.'];
-                continue;
-            }
-
-            try {
-                OrgCountry::updateOrCreate(
-                    ['code' => $code],
-                    [
-                        'name' => $name,
-                        'is_active' => isset($data['is_active']) ? (bool) $data['is_active'] : true,
-                    ]
-                );
-                $successful++;
-            } catch (\Exception $e) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => $e->getMessage()];
+        if (isset($requiredParents[$table])) {
+            [$parentModel, $parentLabel] = $requiredParents[$table];
+            if ($parentModel::count() === 0) {
+                throw new HttpException(422, "Upload {$parentLabel} first.");
             }
         }
 
-        $this->logBatchAudit('COUNTRIES_BULK_IMPORTED', 'OrgCountry', $successful, $failed, count($rows), $actor);
-
-        return $this->formatResult($successful, $failed, $errors);
-    }
-
-    /**
-     * 2. Import Provinces
-     */
-    public function importProvinces(UploadedFile $file, User $actor): array
-    {
-        $this->validateFile($file);
-        $rows = $this->parseCsv($file);
-
-        $countriesById = OrgCountry::pluck('code', 'id')->all();
-        $successful = 0;
-        $failed = 0;
-        $errors = [];
-
-        foreach ($rows as $index => $data) {
-            $rowNum = $index + 2;
-            $code = strtoupper(trim($data['code'] ?? ''));
-            $name = trim($data['name'] ?? '');
-            $countryId = ! empty($data['country_id']) ? (int) $data['country_id'] : null;
-            $countryCode = $countryId && isset($countriesById[$countryId]) ? $countriesById[$countryId] : ($data['country_code'] ?? 'SL');
-
-            if (empty($code) || empty($name)) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => 'Province code and name are required.'];
-                continue;
-            }
-
-            try {
-                OrgProvince::updateOrCreate(
-                    ['code' => $code],
-                    [
-                        'country_id' => $countryId,
-                        'country_code' => $countryCode,
-                        'name' => $name,
-                        'is_active' => isset($data['is_active']) ? (bool) $data['is_active'] : true,
-                    ]
-                );
-                $successful++;
-            } catch (\Exception $e) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => $e->getMessage()];
-            }
-        }
-
-        $this->logBatchAudit('PROVINCES_BULK_IMPORTED', 'OrgProvince', $successful, $failed, count($rows), $actor);
-
-        return $this->formatResult($successful, $failed, $errors);
-    }
-
-    /**
-     * 3. Import Zones / Zonals
-     */
-    public function importZones(UploadedFile $file, User $actor): array
-    {
-        $this->validateFile($file);
-        $rows = $this->parseCsv($file);
-
-        $provincesById = OrgProvince::pluck('code', 'id')->all();
-        $provincesByCode = OrgProvince::pluck('id', 'code')->all();
-        $provincesByOrder = OrgProvince::orderBy('id')->pluck('code')->all(); // 0-based sequential list
-
-        $successful = 0;
-        $failed = 0;
-        $errors = [];
-
-        foreach ($rows as $index => $data) {
-            $rowNum = $index + 2;
-            $code = strtoupper(trim($data['code'] ?? ''));
-            $name = trim($data['name'] ?? '');
-            $provinceId = ! empty($data['province_id']) ? (int) $data['province_id'] : null;
-            $provinceCode = trim($data['province_code'] ?? '');
-
-            if ($provinceId && isset($provincesById[$provinceId])) {
-                $provinceCode = $provincesById[$provinceId];
-            } elseif ($provinceId && isset($provincesByOrder[$provinceId - 1])) {
-                $provinceCode = $provincesByOrder[$provinceId - 1];
-                $provinceId = $provincesByCode[$provinceCode] ?? $provinceId;
-            } elseif ($provinceCode && isset($provincesByCode[$provinceCode])) {
-                $provinceId = $provincesByCode[$provinceCode];
-            }
-
-            if (empty($code) || empty($name) || empty($provinceCode)) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => 'Zone code, name, and valid province are required.'];
-                continue;
-            }
-
-            try {
-                OrgZone::updateOrCreate(
-                    ['code' => $code],
-                    [
-                        'province_id' => $provinceId,
-                        'province_code' => $provinceCode,
-                        'name' => $name,
-                        'is_active' => isset($data['is_active']) ? (bool) $data['is_active'] : true,
-                    ]
-                );
-                $successful++;
-            } catch (\Exception $e) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => $e->getMessage()];
-            }
-        }
-
-        $this->logBatchAudit('ZONES_BULK_IMPORTED', 'OrgZone', $successful, $failed, count($rows), $actor);
-
-        return $this->formatResult($successful, $failed, $errors);
-    }
-
-    /**
-     * 4. Import Regions
-     */
-    public function importRegions(UploadedFile $file, User $actor): array
-    {
-        $this->validateFile($file);
-        $rows = $this->parseCsv($file);
-
-        $zonesById = OrgZone::pluck('code', 'id')->all();
-        $zonesByCode = OrgZone::pluck('id', 'code')->all();
-        $zonesByOrder = OrgZone::orderBy('id')->pluck('code')->all();
-
-        $successful = 0;
-        $failed = 0;
-        $errors = [];
-
-        foreach ($rows as $index => $data) {
-            $rowNum = $index + 2;
-            $code = strtoupper(trim($data['code'] ?? ''));
-            $name = trim($data['name'] ?? '');
-            $zonalId = ! empty($data['zonal_id']) ? (int) $data['zonal_id'] : null;
-            $zonalCode = trim($data['zonal_code'] ?? '');
-
-            if ($zonalId && isset($zonesById[$zonalId])) {
-                $zonalCode = $zonesById[$zonalId];
-            } elseif ($zonalId && isset($zonesByOrder[$zonalId - 1])) {
-                $zonalCode = $zonesByOrder[$zonalId - 1];
-                $zonalId = $zonesByCode[$zonalCode] ?? $zonalId;
-            } elseif ($zonalCode && isset($zonesByCode[$zonalCode])) {
-                $zonalId = $zonesByCode[$zonalCode];
-            }
-
-            if (empty($code) || empty($name) || empty($zonalCode)) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => 'Region code, name, and valid zonal reference are required.'];
-                continue;
-            }
-
-            try {
-                OrgRegion::updateOrCreate(
-                    ['code' => $code],
-                    [
-                        'zonal_id' => $zonalId,
-                        'zonal_code' => $zonalCode,
-                        'name' => $name,
-                        'is_active' => isset($data['is_active']) ? (bool) $data['is_active'] : true,
-                    ]
-                );
-                $successful++;
-            } catch (\Exception $e) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => $e->getMessage()];
-            }
-        }
-
-        $this->logBatchAudit('REGIONS_BULK_IMPORTED', 'OrgRegion', $successful, $failed, count($rows), $actor);
-
-        return $this->formatResult($successful, $failed, $errors);
-    }
-
-    /**
-     * 5. Import Groups
-     */
-    public function importGroups(UploadedFile $file, User $actor): array
-    {
-        $this->validateFile($file);
-        $rows = $this->parseCsv($file);
-
-        $successful = 0;
-        $failed = 0;
-        $errors = [];
-
-        foreach ($rows as $index => $data) {
-            $rowNum = $index + 2;
-            $code = strtoupper(trim($data['code'] ?? ''));
-            $name = trim($data['name'] ?? '');
-
-            if (empty($code) || empty($name)) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => 'Group code and name are required.'];
-                continue;
-            }
-
-            try {
-                OrgGroup::updateOrCreate(
-                    ['code' => $code],
-                    [
-                        'name' => $name,
-                        'description' => $data['description'] ?? null,
-                        'is_active' => isset($data['is_active']) ? (bool) $data['is_active'] : true,
-                    ]
-                );
-                $successful++;
-            } catch (\Exception $e) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => $e->getMessage()];
-            }
-        }
-
-        $this->logBatchAudit('GROUPS_BULK_IMPORTED', 'OrgGroup', $successful, $failed, count($rows), $actor);
-
-        return $this->formatResult($successful, $failed, $errors);
-    }
-
-    /**
-     * 6. Import Branches
-     */
-    public function importBranches(UploadedFile $file, User $actor): array
-    {
-        $this->validateFile($file);
-        $rows = $this->parseCsv($file);
-
-        $regionsById = OrgRegion::pluck('code', 'id')->all();
-        $regionsByCode = OrgRegion::pluck('id', 'code')->all();
-        $defaultRegionCode = OrgRegion::value('code') ?? 'R01';
-
-        $successful = 0;
-        $failed = 0;
-        $errors = [];
-
-        foreach ($rows as $index => $data) {
-            $rowNum = $index + 2;
-            $code = strtoupper(trim($data['code'] ?? ''));
-            $name = trim($data['name'] ?? '');
-            $regionId = ! empty($data['region_id']) ? (int) $data['region_id'] : null;
-            $regionCode = trim($data['region_code'] ?? '');
-
-            if ($regionId && isset($regionsById[$regionId])) {
-                $regionCode = $regionsById[$regionId];
-            } elseif ($regionCode && isset($regionsByCode[$regionCode])) {
-                $regionId = $regionsByCode[$regionCode];
-            } elseif (empty($regionCode)) {
-                $regionCode = $defaultRegionCode;
-            }
-
-            if (empty($code) || empty($name)) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => 'Branch code and name are required.'];
-                continue;
-            }
-
-            try {
-                OrgBranch::updateOrCreate(
-                    ['code' => $code],
-                    [
-                        'name' => $name,
-                        'region_code' => $regionCode,
-                        'region_id' => $regionId,
-                        'group_id' => ! empty($data['group_id']) ? (int) $data['group_id'] : null,
-                        'province_id' => ! empty($data['province_id']) ? (int) $data['province_id'] : null,
-                        'zone_id' => ! empty($data['zone_id']) ? (int) $data['zone_id'] : null,
-                        'address_line1' => $data['address_line1'] ?? null,
-                        'address_line2' => $data['address_line2'] ?? null,
-                        'city' => $data['city'] ?? null,
-                        'postal_code' => $data['postal_code'] ?? null,
-                        'phone_primary' => $data['phone_primary'] ?? null,
-                        'phone_secondary' => $data['phone_secondary'] ?? null,
-                        'email' => $data['email'] ?? null,
-                        'fax' => $data['fax'] ?? null,
-                        'opening_date' => $this->parseFlexibleDate($data['opening_date'] ?? null),
-                        'branch_type' => $data['branch_type'] ?? 'city',
-                        'latitude' => ! empty($data['latitude']) ? (float) $data['latitude'] : null,
-                        'longitude' => ! empty($data['longitude']) ? (float) $data['longitude'] : null,
-                        'is_active' => isset($data['is_active']) ? (bool) $data['is_active'] : true,
-                        'is_head_office' => isset($data['is_head_office']) ? (bool) $data['is_head_office'] : false,
-                    ]
-                );
-                $successful++;
-            } catch (\Exception $e) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => $e->getMessage()];
-            }
-        }
-
-        $this->logBatchAudit('BRANCHES_BULK_IMPORTED', 'OrgBranch', $successful, $failed, count($rows), $actor);
-
-        return $this->formatResult($successful, $failed, $errors);
-    }
-
-    /**
-     * 7. Import Departments
-     */
-    public function importDepartments(UploadedFile $file, User $actor): array
-    {
-        $this->validateFile($file);
-        $rows = $this->parseCsv($file);
-
-        $successful = 0;
-        $failed = 0;
-        $errors = [];
-
-        foreach ($rows as $index => $data) {
-            $rowNum = $index + 2;
-            $code = strtoupper(trim($data['code'] ?? ''));
-            $name = trim($data['name'] ?? '');
-
-            if (empty($code) || empty($name)) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => 'Department code and name are required.'];
-                continue;
-            }
-
-            try {
-                OrgDepartment::updateOrCreate(
-                    ['code' => $code],
-                    [
-                        'name' => $name,
-                        'description' => $data['description'] ?? null,
-                        'head_id' => ! empty($data['head_id']) ? (int) $data['head_id'] : null,
-                        'head_code' => $data['head_code'] ?? null,
-                        'is_active' => isset($data['is_active']) ? (bool) $data['is_active'] : true,
-                    ]
-                );
-                $successful++;
-            } catch (\Exception $e) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => $e->getMessage()];
-            }
-        }
-
-        $this->logBatchAudit('DEPARTMENTS_BULK_IMPORTED', 'OrgDepartment', $successful, $failed, count($rows), $actor);
-
-        return $this->formatResult($successful, $failed, $errors);
-    }
-
-    /**
-     * 8. Import Designations
-     */
-    public function importDesignations(UploadedFile $file, User $actor): array
-    {
-        $this->validateFile($file);
-        $rows = $this->parseCsv($file);
-
-        $departmentsById = OrgDepartment::pluck('code', 'id')->all();
-        $departmentsByCode = OrgDepartment::pluck('id', 'code')->all();
-        $departmentsByOrder = OrgDepartment::orderBy('id')->pluck('code')->all();
-        $defaultDeptCode = OrgDepartment::value('code') ?? 'DEP01';
-
-        $successful = 0;
-        $failed = 0;
-        $errors = [];
-
-        foreach ($rows as $index => $data) {
-            $rowNum = $index + 2;
-            $code = strtoupper(trim($data['code'] ?? ''));
-            $name = trim($data['name'] ?? '');
-            $departmentId = ! empty($data['department_id']) ? (int) $data['department_id'] : null;
-            $departmentCode = trim($data['department_code'] ?? '');
-
-            if ($departmentId && isset($departmentsById[$departmentId])) {
-                $departmentCode = $departmentsById[$departmentId];
-            } elseif ($departmentId && isset($departmentsByOrder[$departmentId - 1])) {
-                $departmentCode = $departmentsByOrder[$departmentId - 1];
-                $departmentId = $departmentsByCode[$departmentCode] ?? $departmentId;
-            } elseif ($departmentCode && isset($departmentsByCode[$departmentCode])) {
-                $departmentId = $departmentsByCode[$departmentCode];
-            } elseif (empty($departmentCode)) {
-                $departmentCode = $defaultDeptCode;
-            }
-
-            if (empty($code) || empty($name)) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => 'Designation code and title are required.'];
-                continue;
-            }
-
-            try {
-                OrgDesignation::updateOrCreate(
-                    ['code' => $code],
-                    [
-                        'name' => $name,
-                        'department_code' => $departmentCode,
-                        'department_id' => $departmentId,
-                        'level' => $data['level'] ?? 'Mid',
-                        'order_weight' => isset($data['order_weight']) ? (int) $data['order_weight'] : 0,
-                        'description' => $data['description'] ?? null,
-                        'is_active' => isset($data['is_active']) ? (bool) $data['is_active'] : true,
-                    ]
-                );
-                $successful++;
-            } catch (\Exception $e) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => $e->getMessage()];
-            }
-        }
-
-        $this->logBatchAudit('DESIGNATIONS_BULK_IMPORTED', 'OrgDesignation', $successful, $failed, count($rows), $actor);
-
-        return $this->formatResult($successful, $failed, $errors);
-    }
-
-    /**
-     * 9. Process and ingest Employees (supports both Vector ID and GIAM code schemas)
-     */
-    public function importEmployees(UploadedFile $file, User $actor): array
-    {
-        $this->validateFile($file);
-        $rows = $this->parseCsv($file);
-
-        if (empty($rows)) {
-            throw new HttpException(422, 'Uploaded CSV file is empty.');
-        }
-
-        $firstRow = $rows[0];
-        if (isset($firstRow['username']) && (isset($firstRow['role']) || isset($firstRow['user_type']))) {
-            throw new HttpException(422, 'This appears to be a GIAM User import file. Please select Users as the target entity.');
-        }
-
-        // Exactly 7 consolidated pre-flight SELECT queries
-        $existingEmployees = Employee::withTrashed()->get()->keyBy('employee_code');
-        $existingEmployeeCodes = array_flip($existingEmployees->keys()->toArray());
-
-        $departments = OrgDepartment::orderBy('id')->get();
-        $departmentsById = $departments->pluck('code', 'id')->all();
-        $departmentsByCode = $departments->pluck('id', 'code')->all();
-        $departmentsByOrder = $departments->pluck('code')->all();
-        $defaultDept = $departments->first();
-
-        $designations = OrgDesignation::orderBy('id')->get();
-        $designationsById = $designations->pluck('code', 'id')->all();
-        $designationsByCode = $designations->pluck('id', 'code')->all();
-        $designationsByOrder = $designations->pluck('code')->all();
-        $defaultDesig = $designations->first();
-
-        $provinces = OrgProvince::orderBy('id')->get();
-        $provincesById = $provinces->pluck('code', 'id')->all();
-        $provincesByCode = $provinces->pluck('id', 'code')->all();
-        $provincesByOrder = $provinces->pluck('code')->all();
-        $defaultProv = $provinces->first();
-
-        $zones = OrgZone::orderBy('id')->get();
-        $zonesById = $zones->pluck('code', 'id')->all();
-        $zonesByCode = $zones->pluck('id', 'code')->all();
-        $zonesByOrder = $zones->pluck('code')->all();
-        $defaultZone = $zones->first();
-
-        $regions = OrgRegion::orderBy('id')->get();
-        $regionsById = $regions->pluck('code', 'id')->all();
-        $regionsByCode = $regions->pluck('id', 'code')->all();
-        $regionsByOrder = $regions->pluck('code')->all();
-        $defaultReg = $regions->first();
-
-        $branches = OrgBranch::orderBy('id')->get();
-        $branchesById = $branches->pluck('code', 'id')->all();
-        $branchesByCode = $branches->pluck('id', 'code')->all();
-        $branchesByOrder = $branches->pluck('code')->all();
-        $seenEmployeeCodes = [];
-
-        $successful = 0;
-        $failed = 0;
-        $errors = [];
-
-        foreach ($rows as $index => $data) {
-            $rowNum = $index + 2;
-
-            $empCode = trim($data['employee_code'] ?? '');
-            if (empty($empCode) || $empCode === 'NULL') {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => 'employee_code is required.'];
-                continue;
-            }
-
-            // Normalize scientific notation if excel mangled it
-            if (is_numeric($empCode) && str_contains(strtoupper($empCode), 'E')) {
-                $empCode = sprintf('%.0f', (float) $empCode);
-            }
-
-            if (isset($seenEmployeeCodes[$empCode])) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => "Duplicate employee_code '{$empCode}' inside CSV file."];
-                continue;
-            }
-            $seenEmployeeCodes[$empCode] = true;
-
-            // Resolve Dual Keys: Department
-            $deptId = ! empty($data['department_id']) && is_numeric($data['department_id']) ? (int) $data['department_id'] : null;
-            $deptCode = trim($data['department_code'] ?? '');
-            if ($deptId && isset($departmentsById[$deptId])) {
-                $deptCode = $departmentsById[$deptId];
-            } elseif ($deptId && isset($departmentsByOrder[$deptId - 1])) {
-                $deptCode = $departmentsByOrder[$deptId - 1];
-                $deptId = $departmentsByCode[$deptCode] ?? $deptId;
-            } elseif ($deptCode && isset($departmentsByCode[$deptCode])) {
-                $deptId = $departmentsByCode[$deptCode];
-            } elseif (! empty($deptCode)) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => "The selected department code '{$deptCode}' is invalid."];
-                continue;
-            } else {
-                $deptCode = $defaultDept?->code ?? 'DEP01';
-                $deptId = $defaultDept?->id;
-            }
-
-            // Resolve Dual Keys: Designation
-            $desigId = ! empty($data['designation_id']) && is_numeric($data['designation_id']) ? (int) $data['designation_id'] : null;
-            $desigCode = trim($data['designation_code'] ?? '');
-            if ($desigId && isset($designationsById[$desigId])) {
-                $desigCode = $designationsById[$desigId];
-            } elseif ($desigId && isset($designationsByOrder[$desigId - 1])) {
-                $desigCode = $designationsByOrder[$desigId - 1];
-                $desigId = $designationsByCode[$desigCode] ?? $desigId;
-            } elseif ($desigCode && isset($designationsByCode[$desigCode])) {
-                $desigId = $designationsByCode[$desigCode];
-            } elseif (! empty($desigCode)) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => "The selected designation code '{$desigCode}' is invalid."];
-                continue;
-            } else {
-                $desigCode = $defaultDesig?->code ?? 'DES01';
-                $desigId = $defaultDesig?->id;
-            }
-
-            // Resolve Dual Keys: Province
-            $provId = ! empty($data['province_id']) && is_numeric($data['province_id']) ? (int) $data['province_id'] : null;
-            $provCode = trim($data['province_code'] ?? '');
-            if ($provId && isset($provincesById[$provId])) {
-                $provCode = $provincesById[$provId];
-            } elseif ($provId && isset($provincesByOrder[$provId - 1])) {
-                $provCode = $provincesByOrder[$provId - 1];
-                $provId = $provincesByCode[$provCode] ?? $provId;
-            } elseif ($provCode && isset($provincesByCode[$provCode])) {
-                $provId = $provincesByCode[$provCode];
-            } elseif (! empty($provCode)) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => "The selected province code '{$provCode}' is invalid."];
-                continue;
-            } else {
-                $provCode = $defaultProv?->code ?? 'WP';
-                $provId = $defaultProv?->id;
-            }
-
-            // Resolve Dual Keys: Zone
-            $zoneId = ! empty($data['zonal_id']) && is_numeric($data['zonal_id']) ? (int) $data['zonal_id'] : null;
-            $zoneCode = trim($data['zonal_code'] ?? '');
-            if ($zoneId && isset($zonesById[$zoneId])) {
-                $zoneCode = $zonesById[$zoneId];
-            } elseif ($zoneId && isset($zonesByOrder[$zoneId - 1])) {
-                $zoneCode = $zonesByOrder[$zoneId - 1];
-                $zoneId = $zonesByCode[$zoneCode] ?? $zoneId;
-            } elseif ($zoneCode && isset($zonesByCode[$zoneCode])) {
-                $zoneId = $zonesByCode[$zoneCode];
-            } elseif (! empty($zoneCode)) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => "The selected zonal code '{$zoneCode}' is invalid."];
-                continue;
-            } else {
-                $zoneCode = $defaultZone?->code ?? 'Z01';
-                $zoneId = $defaultZone?->id;
-            }
-
-            // Resolve Dual Keys: Region
-            $regId = ! empty($data['region_id']) && is_numeric($data['region_id']) ? (int) $data['region_id'] : null;
-            $regCode = trim($data['region_code'] ?? '');
-            if ($regId && isset($regionsById[$regId])) {
-                $regCode = $regionsById[$regId];
-            } elseif ($regId && isset($regionsByOrder[$regId - 1])) {
-                $regCode = $regionsByOrder[$regId - 1];
-                $regId = $regionsByCode[$regCode] ?? $regId;
-            } elseif ($regCode && isset($regionsByCode[$regCode])) {
-                $regId = $regionsByCode[$regCode];
-            } elseif (! empty($regCode)) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => "The selected region code '{$regCode}' is invalid."];
-                continue;
-            } else {
-                $regCode = $defaultReg?->code ?? 'R01';
-                $regId = $defaultReg?->id;
-            }
-
-            // Resolve Dual Keys: Branch
-            $branchId = ! empty($data['branch_id']) && is_numeric($data['branch_id']) ? (int) $data['branch_id'] : null;
-            $branchCode = trim($data['branch_code'] ?? '');
-            if ($branchId && isset($branchesById[$branchId])) {
-                $branchCode = $branchesById[$branchId];
-            } elseif ($branchId && isset($branchesByOrder[$branchId - 1])) {
-                $branchCode = $branchesByOrder[$branchId - 1];
-                $branchId = $branchesByCode[$branchCode] ?? $branchId;
-            } elseif ($branchCode && isset($branchesByCode[$branchCode])) {
-                $branchId = $branchesByCode[$branchCode];
-            }
-
-            // Dates and names
-            $fName = trim($data['f_name'] ?? '');
-            $lName = trim($data['l_name'] ?? '');
-            $fullName = trim($data['full_name'] ?? ($fName . ' ' . $lName));
-            $nameInitials = trim($data['name_with_initials'] ?? $fullName);
-            $dob = $this->parseFlexibleDate($data['date_of_birth'] ?? null) ?? '1990-01-01';
-            $startDate = $this->parseFlexibleDate($data['start_date'] ?? ($data['joined_at'] ?? null)) ?? now()->toDateString();
-            $joinedAt = $this->parseFlexibleDate($data['joined_at'] ?? null);
-
-            $idType = strtolower(trim($data['id_type'] ?? 'nic'));
-            if (! in_array($idType, ['nic', 'passport', 'driving_license'])) {
-                $idType = 'nic';
-            }
-
-            $idNumber = trim($data['id_number'] ?? '');
-            if (is_numeric($idNumber) && str_contains(strtoupper($idNumber), 'E')) {
-                $idNumber = sprintf('%.0f', (float) $idNumber);
-            }
-            if (empty($idNumber) || $idNumber === 'NULL') {
-                $idNumber = 'ID-' . $empCode;
-            }
-
-            $email = trim($data['email'] ?? '');
-            if (empty($email) || ! filter_var($email, FILTER_VALIDATE_EMAIL)) {
-                $email = strtolower($empCode) . '@cdp.lk';
-            }
-
-            $phone = trim($data['phone'] ?? ($data['phone_primary'] ?? ''));
-            if (empty($phone) || $phone === 'NULL') {
-                $phone = '+94770000000';
-            }
-
-            $employeeType = strtolower(trim($data['employee_type'] ?? 'permanent'));
-            if (! in_array($employeeType, ['permanent', 'contract', 'probation', 'intern', 'part_time'])) {
-                $employeeType = 'permanent';
-            }
-
-            try {
-                $payload = [
-                    'employee_code' => $empCode,
-                    'f_name' => $fName ?: 'Employee',
-                    'l_name' => $lName ?: $empCode,
-                    'full_name' => $fullName ?: 'Employee ' . $empCode,
-                    'name_with_initials' => $nameInitials ?: $empCode,
-                    'employee_type' => $employeeType,
-                    'id_type' => $idType,
-                    'id_number' => $idNumber,
-                    'date_of_birth' => $dob,
-                    'email' => $email,
-                    'phone' => $phone,
-                    'address_line_1' => $data['address_line_1'] ?? 'Headquarters',
-                    'city' => $data['city'] ?? 'Colombo',
-                    'country' => $data['country'] ?? 'Sri Lanka',
-                    'postal_code' => $data['postal_code'] ?? null,
-                    'phone_primary' => $data['phone_primary'] ?? $phone,
-                    'phone_secondary' => $data['phone_secondary'] ?? null,
-                    'have_whatsapp' => isset($data['have_whatsapp']) ? (bool) $data['have_whatsapp'] : false,
-                    'whatsapp_number' => $data['whatsapp_number'] ?? null,
-                    'start_date' => $startDate,
-                    'end_date' => $this->parseFlexibleDate($data['end_date'] ?? null),
-                    'joined_at' => $joinedAt,
-                    'is_active' => isset($data['is_active']) ? (bool) $data['is_active'] : true,
-                    // Dual Keys
-                    'department_code' => $deptCode,
-                    'department_id' => $deptId,
-                    'designation_code' => $desigCode,
-                    'designation_id' => $desigId,
-                    'province_code' => $provCode,
-                    'province_id' => $provId,
-                    'zonal_code' => $zoneCode,
-                    'zonal_id' => $zoneId,
-                    'region_code' => $regCode,
-                    'region_id' => $regId,
-                    'branch_code' => $branchCode ?: null,
-                    'branch_id' => $branchId ?: null,
-                    'reporting_manager_id' => ! empty($data['reporting_manager_id']) && is_numeric($data['reporting_manager_id']) ? (int) $data['reporting_manager_id'] : null,
-                ];
-
-                if ($existing = $existingEmployees->get($empCode)) {
-                    $existing->update($payload);
-                } else {
-                    $created = Employee::create($payload);
-                    $existingEmployees->put($empCode, $created);
-                }
-
-                $existingEmployeeCodes[$empCode] = true;
-                $successful++;
-            } catch (\Exception $e) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => $e->getMessage()];
-            }
-        }
-
-        $this->logBatchAudit('EMPLOYEES_BULK_IMPORTED', 'Employee', $successful, $failed, count($rows), $actor);
-
-        return $this->formatResult($successful, $failed, $errors);
-    }
-
-    /**
-     * 10. Process and ingest Users (supports both Vector ID and GIAM code schemas)
-     */
-    public function importUsers(UploadedFile $file, User $actor): array
-    {
-        $this->validateFile($file);
-        $rows = $this->parseCsv($file);
-
-        if (empty($rows)) {
-            throw new HttpException(422, 'Uploaded CSV file is empty.');
-        }
-
-        $firstRow = $rows[0];
-        if (isset($firstRow['id_type']) || isset($firstRow['id_number']) || isset($firstRow['start_date'])) {
-            throw new HttpException(422, 'This appears to be an Employee Master file. Please select Employees as the target entity.');
-        }
-
-        $rolesByName = Role::where('guard_name', 'web')->get()->keyBy('name');
-        $employeesById = Employee::pluck('employee_code', 'id')->all();
-        $employeesByCode = Employee::pluck('id', 'employee_code')->all();
-
-        $seenUsernames = [];
-        $seenEmails = [];
-
-        $successful = 0;
-        $failed = 0;
-        $errors = [];
-
-        foreach ($rows as $index => $data) {
-            $rowNum = $index + 2;
-
-            $username = trim($data['username'] ?? '');
-            if (is_numeric($username) && str_contains(strtoupper($username), 'E')) {
-                $username = sprintf('%.0f', (float) $username);
-            }
-
-            $email = trim($data['email'] ?? '');
-            $name = trim($data['name'] ?? ($username ?: 'User'));
-            $userType = strtolower(trim($data['user_type'] ?? 'staff'));
-            if (! in_array($userType, ['staff', 'admin', 'system'])) {
-                $userType = 'staff';
-            }
-
-            if (empty($username)) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => 'Username is required.'];
-                continue;
-            }
-
-            // Resolve Employee Dual Keys:
-            // 1. By email match first (Vector and enterprise identity standard)
-            // 2. By ID document / username match
-            // 3. By employee_code or employee_id
-            $matchingEmp = null;
-            if (! empty($email) && $email !== 'NULL') {
-                $matchingEmp = Employee::where('email', $email)->first();
-            }
-            if (! $matchingEmp && ! empty($username)) {
-                $matchingEmp = Employee::where('id_number', $username)->first();
-            }
-            if (! $matchingEmp && ! empty($data['employee_code'])) {
-                $matchingEmp = Employee::where('employee_code', trim($data['employee_code']))->first();
-            }
-            if (! $matchingEmp && ! empty($data['employee_id']) && is_numeric($data['employee_id'])) {
-                $matchingEmp = Employee::find((int) $data['employee_id']);
-            }
-
-            // Fallback email from matching employee or username if blank in Vector
-            if (empty($email) || $email === 'NULL' || ! filter_var($email, FILTER_VALIDATE_EMAIL)) {
-                if ($matchingEmp && ! empty($matchingEmp->email)) {
-                    $email = $matchingEmp->email;
-                } else {
-                    $cleanHandle = strtolower(preg_replace('/[^a-zA-Z0-9]/', '', $username));
-                    $email = ($cleanHandle ?: 'user_' . $rowNum) . '@cdp.lk';
-                }
-            }
-
-            if (isset($seenUsernames[$username])) {
-                $username = $username . '_' . $rowNum;
-            }
-            if (isset($seenEmails[$email])) {
-                $parts = explode('@', $email);
-                $email = $parts[0] . '+' . $rowNum . '@' . ($parts[1] ?? 'cdp.lk');
-            }
-            $seenUsernames[$username] = true;
-            $seenEmails[$email] = true;
-
-            $empCode = null;
-            $empId = null;
-
-            if ($matchingEmp) {
-                // Ensure the employee is not already claimed by a different user account
-                $alreadyClaimed = User::where('employee_code', $matchingEmp->employee_code)
-                    ->where('username', '!=', $username)
-                    ->exists();
-
-                if (! $alreadyClaimed) {
-                    $empCode = $matchingEmp->employee_code;
-                    $empId = $matchingEmp->id;
-                }
-            }
-
-            // Role assignment
-            $roleName = ! empty($data['role']) ? trim($data['role']) : 'Staff';
-            if (! $rolesByName->has($roleName)) {
-                $roleName = 'Staff';
-            }
-
-            $targetRole = $rolesByName->get($roleName);
-            if ($targetRole) {
-                try {
-                    $this->grantAuthorityService->validateRoleAssignment($actor, collect([$targetRole]));
-                } catch (\Exception $e) {
-                    $failed++;
-                    $errors[] = [
-                        'row' => $rowNum,
-                        'reason' => 'Privilege escalation rejected: ' . $e->getMessage(),
-                    ];
-                    continue;
-                }
-            }
-
-            // Enterprise NIST/ASVS compliant temporary password for bulk imported accounts
-            $tempPassword = Str::random(16) . '@A1';
-
-            try {
-                DB::transaction(function () use (
-                    $empCode, $empId, $name, $username, $email, $tempPassword,
-                    $userType, $data, $roleName, $actor
-                ) {
-                    $user = User::updateOrCreate(
-                        ['username' => $username],
-                        [
-                            'employee_code' => $empCode ?: null,
-                            'employee_id' => $empId ?: null,
-                            'name' => $name,
-                            'email' => $email,
-                            'password' => $tempPassword,
-                            'user_type' => $userType,
-                            'is_active' => isset($data['is_active']) ? (bool) $data['is_active'] : true,
-                            'can_login' => isset($data['can_login']) ? (bool) $data['can_login'] : true,
-                            'must_change_password' => true,
-                            'password_changed_at' => now(),
-                        ]
-                    );
-
-                    $user->syncRoles([$roleName]);
-                });
-
-                $successful++;
-            } catch (\Exception $e) {
-                $failed++;
-                $errors[] = ['row' => $rowNum, 'reason' => $e->getMessage()];
-            }
-        }
-
-        $this->logBatchAudit('USERS_BULK_IMPORTED', 'User', $successful, $failed, count($rows), $actor);
-
-        return $this->formatResult($successful, $failed, $errors);
-    }
-
-    /**
-     * Parse CSV into array of associative arrays with cleaned headers.
-     */
-    protected function parseCsv(UploadedFile $file): array
-    {
-        $handle = fopen($file->getRealPath(), 'r');
+        $path = $file instanceof UploadedFile ? $file->getRealPath() : $file;
+        $handle = fopen($path, 'r');
         if ($handle === false) {
             throw new HttpException(422, 'Unable to open uploaded CSV file.');
         }
 
-        $header = fgetcsv($handle);
-        if (! $header) {
+        $headers = fgetcsv($handle);
+        if (! $headers) {
             fclose($handle);
-            return [];
+            throw new HttpException(422, 'Empty or invalid CSV file.');
         }
 
-        // Clean UTF-8 BOM
-        $header[0] = preg_replace('/[\x00-\x1F\x80-\xFF]/', '', $header[0]);
-        $header = array_map(function ($h) {
-            return strtolower(trim($h));
-        }, $header);
+        // Clean UTF-8 BOM and trim headers (matches Vector)
+        $headers = array_map(fn ($header) => trim((string) $header, "\xEF\xBB\xBF"), $headers);
+        $headers = array_map('trim', $headers);
 
-        $rows = [];
-        while (($row = fgetcsv($handle)) !== false) {
-            if (empty(array_filter($row))) {
+        // Pre-scan employee_codes for forward reporting_manager_code references
+        $csvEmployeeCodes = [];
+        if ($table === 'employees') {
+            $empCodeIdx = array_search('employee_code', $headers, true);
+            if ($empCodeIdx !== false) {
+                while (($scanRow = fgetcsv($handle)) !== false) {
+                    if (isset($scanRow[$empCodeIdx]) && trim((string) $scanRow[$empCodeIdx]) !== '') {
+                        $csvEmployeeCodes[strtoupper(trim((string) $scanRow[$empCodeIdx]))] = true;
+                    }
+                }
+                rewind($handle);
+                fgetcsv($handle); // skip header
+            }
+        }
+
+        $successful = 0;
+        $failed = 0;
+        $errors = [];
+        $failedRowsByNumber = [];
+        $seenUniqueKeys = [];
+        $seenEmails = [];
+        $seenPhones = [];
+        $deferredManagers = [];
+        $preloadedRoles = ($table === 'users')
+            ? Role::where('guard_name', 'web')->with('permissions')->get()->keyBy('name')->all()
+            : [];
+        $chunk = [];
+        $rowNumber = 1;
+
+        while (($rowData = fgetcsv($handle)) !== false) {
+            $rowNumber++;
+
+            // Skip completely empty trailing lines
+            if (count($rowData) === 1 && ($rowData[0] === null || trim((string) $rowData[0]) === '')) {
                 continue;
             }
-            if (count($row) === count($header)) {
-                $rows[] = array_combine($header, array_map('trim', $row));
+
+            if (count($headers) !== count($rowData)) {
+                $failed++;
+                $reason = 'Column count mismatch. Expected '.count($headers).', got '.count($rowData);
+                $errors[] = [
+                    'row' => $rowNumber,
+                    'field' => 'row',
+                    'reason' => $reason,
+                    'error' => $reason,
+                ];
+                continue;
             }
+
+            $rawAssoc = array_combine($headers, $rowData);
+            $data = $this->cleanData($rawAssoc);
+
+            // R5: Reject duplicate unique key / email within the same CSV file
+            $uKey = $config['unique_key'];
+            $uVal = isset($data[$uKey]) ? strtolower((string) $data[$uKey]) : '';
+            if ($uVal !== '' && isset($seenUniqueKeys[$uVal])) {
+                $failed++;
+                $reason = "Duplicate {$uKey} '{$data[$uKey]}' within the same CSV file.";
+                $errors[] = [
+                    'row' => $rowNumber,
+                    'field' => $uKey,
+                    'reason' => $reason,
+                    'error' => $reason,
+                ];
+                $failedRowsByNumber[$rowNumber] = $rawAssoc;
+                continue;
+            }
+            if ($table === 'users' && ! empty($data['email'])) {
+                $emailKey = strtolower((string) $data['email']);
+                if (isset($seenEmails[$emailKey])) {
+                    $failed++;
+                    $reason = "Duplicate email '{$data['email']}' within the same CSV file.";
+                    $errors[] = [
+                        'row' => $rowNumber,
+                        'field' => 'email',
+                        'reason' => $reason,
+                        'error' => $reason,
+                    ];
+                    $failedRowsByNumber[$rowNumber] = $rawAssoc;
+                    continue;
+                }
+                $seenEmails[$emailKey] = true;
+            }
+            if ($table === 'employees') {
+                if (! empty($data['email'])) {
+                    $emailKey = strtolower((string) $data['email']);
+                    if (isset($seenEmails[$emailKey])) {
+                        $failed++;
+                        $reason = "Duplicate email '{$data['email']}' within the same CSV file.";
+                        $errors[] = ['row' => $rowNumber, 'field' => 'email', 'reason' => $reason, 'error' => $reason];
+                        $failedRowsByNumber[$rowNumber] = $rawAssoc;
+                        continue;
+                    }
+                    $seenEmails[$emailKey] = true;
+                }
+                if (! empty($data['phone_primary'])) {
+                    $phoneNorm = \App\Services\User\SriLankaPhoneNormalizer::normalize($this->cleanPhoneNumber($data['phone_primary']));
+                    if ($phoneNorm && isset($seenPhones[$phoneNorm])) {
+                        $failed++;
+                        $reason = "Duplicate phone_primary '{$data['phone_primary']}' within the same CSV file.";
+                        $errors[] = ['row' => $rowNumber, 'field' => 'phone_primary', 'reason' => $reason, 'error' => $reason];
+                        $failedRowsByNumber[$rowNumber] = $rawAssoc;
+                        continue;
+                    }
+                    if ($phoneNorm) {
+                        $seenPhones[$phoneNorm] = true;
+                    }
+                }
+            }
+            if ($uVal !== '') {
+                $seenUniqueKeys[$uVal] = true;
+            }
+
+            $chunk[] = [
+                'row_number' => $rowNumber,
+                'raw' => $rawAssoc,
+                'data' => $this->preprocessRowData($data),
+            ];
+
+            if (count($chunk) >= 100) {
+                $this->processChunk($table, $config, $chunk, $actor, $csvEmployeeCodes, $preloadedRoles, $successful, $failed, $errors, $failedRowsByNumber, $deferredManagers);
+                $chunk = [];
+            }
+        }
+
+        if (! empty($chunk)) {
+            $this->processChunk($table, $config, $chunk, $actor, $csvEmployeeCodes, $preloadedRoles, $successful, $failed, $errors, $failedRowsByNumber, $deferredManagers);
         }
 
         fclose($handle);
-        return $rows;
+
+        // Pass 2: Resolve deferred reporting_manager_code links for employees
+        if (! empty($deferredManagers)) {
+            $mgrCodes = array_values(array_unique(array_column($deferredManagers, 'manager_code')));
+            $mgrsByCode = Employee::whereIn('employee_code', $mgrCodes)->get()->keyBy(fn ($e) => strtoupper($e->employee_code));
+            foreach ($deferredManagers as $item) {
+                $mgr = $mgrsByCode[strtoupper($item['manager_code'])] ?? null;
+                if ($mgr) {
+                    Employee::where('id', $item['employee_id'])->update([
+                        'reporting_manager_id' => $mgr->id,
+                        'reporting_manager_code' => $mgr->employee_code,
+                    ]);
+                }
+            }
+        }
+
+        $this->logBatchAudit(
+            $config['audit_action'],
+            $config['audit_entity'],
+            $successful,
+            $failed,
+            $successful + $failed,
+            $actor
+        );
+
+        if ($table === 'users') {
+            app(\Spatie\Permission\PermissionRegistrar::class)->forgetCachedPermissions();
+        }
+
+        if (! empty($errors)) {
+            usort($errors, fn (array $a, array $b) => ($a['row'] ?? 0) <=> ($b['row'] ?? 0));
+        }
+
+        $result = $this->formatResult($successful, $failed, $errors);
+        $result['parsed_rows'] = $failedRowsByNumber;
+
+        return $result;
     }
 
     /**
-     * Flexible date parser supporting Vector mm/dd/yyyy, dd/mm/yyyy, and standard yyyy-mm-dd formats.
+     * Clean and sanitize row input data (matches Vector).
      */
-    protected function parseFlexibleDate(?string $value): ?string
+    protected function cleanData(array $data): array
     {
-        if (empty($value) || $value === 'NULL') {
+        $cleaned = [];
+        foreach ($data as $key => $value) {
+            if ($value === null) {
+                $cleaned[$key] = null;
+                continue;
+            }
+            $trimmed = trim((string) $value);
+            if ($trimmed === '' || strtoupper($trimmed) === 'NULL' || $trimmed === '\N') {
+                $cleaned[$key] = null;
+            } else {
+                $cleaned[$key] = $trimmed;
+            }
+        }
+
+        return $cleaned;
+    }
+
+    /**
+     * Common Row Data Preprocessing (matches Vector).
+     */
+    protected function preprocessRowData(array $data): array
+    {
+        $dateFields = ['opening_date', 'date_of_birth', 'start_date', 'end_date', 'joined_at'];
+        foreach ($dateFields as $field) {
+            if (! empty($data[$field])) {
+                $data[$field] = $this->parseDate($data[$field]);
+            }
+        }
+
+        $booleanDefaults = [
+            'is_active' => true,
+            'can_login' => true,
+            'is_head_office' => false,
+            'have_whatsapp' => false,
+            'is_top_level' => false,
+        ];
+        foreach ($booleanDefaults as $field => $default) {
+            if (array_key_exists($field, $data)) {
+                $data[$field] = $this->parseBoolean($data[$field], $default);
+            }
+        }
+
+        $phoneFields = ['phone_primary', 'phone_secondary', 'phone', 'whatsapp_number', 'fax'];
+        foreach ($phoneFields as $field) {
+            if (! empty($data[$field])) {
+                $data[$field] = $this->cleanPhoneNumber($data[$field]);
+            }
+        }
+
+        return $data;
+    }
+
+    protected function parseBoolean($value, bool $default = false): bool
+    {
+        if ($value === null || trim((string) $value) === '') {
+            return $default;
+        }
+        $val = strtolower(trim((string) $value));
+        if (in_array($val, ['1', 'true', 'yes', 'y', 'on'], true)) {
+            return true;
+        }
+        if (in_array($val, ['0', 'false', 'no', 'n', 'off'], true)) {
+            return false;
+        }
+
+        throw new \InvalidArgumentException("Invalid boolean value '{$value}'. Expected 1/0 or true/false.");
+    }
+
+    protected function parseDate($date): ?string
+    {
+        if (empty($date)) {
             return null;
         }
 
+        $date = trim((string) $date);
+
+        if (preg_match('/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/', $date, $matches)) {
+            $day = str_pad($matches[1], 2, '0', STR_PAD_LEFT);
+            $month = str_pad($matches[2], 2, '0', STR_PAD_LEFT);
+            $year = $matches[3];
+
+            if (checkdate((int) $month, (int) $day, (int) $year)) {
+                $result = "{$year}-{$month}-{$day}";
+                if (! empty($matches[4])) {
+                    $hour = str_pad($matches[4], 2, '0', STR_PAD_LEFT);
+                    $minute = str_pad($matches[5], 2, '0', STR_PAD_LEFT);
+                    $second = ! empty($matches[6]) ? str_pad($matches[6], 2, '0', STR_PAD_LEFT) : '00';
+                    $result .= " {$hour}:{$minute}:{$second}";
+                }
+
+                return $result;
+            }
+        }
+
         try {
-            return Carbon::parse($value)->toDateString();
+            $parsed = Carbon::parse($date);
+            $hasTime = in_array($parsed->format('H:i:s'), ['00:00:00'], true) === false;
+
+            return $parsed->format($hasTime ? 'Y-m-d H:i:s' : 'Y-m-d');
         } catch (\Exception $e) {
+            throw new \InvalidArgumentException("Invalid date format '{$date}'.");
+        }
+    }
+
+    protected function cleanPhoneNumber($phone): ?string
+    {
+        if (empty($phone)) {
             return null;
         }
+
+        return preg_replace('/[^0-9+]/', '', (string) $phone);
+    }
+
+    /**
+     * Preload parent dependency models and existing unique-key rows once per chunk to eliminate N+1 queries.
+     */
+    protected function processChunk(
+        string $table,
+        array $config,
+        array $chunk,
+        User $actor,
+        array $csvEmployeeCodes,
+        array $preloadedRoles,
+        int &$successful,
+        int &$failed,
+        array &$errors,
+        array &$failedRowsByNumber,
+        array &$deferredManagers
+    ): void {
+        $preloadedDeps = $this->preloadChunkDependencies($table, $config, $chunk);
+        if ($table === 'employees') {
+            $preloadedUnique = $this->preloadEmployeeUnique($chunk);
+            $preloadedExisting = $preloadedUnique['existing_by_code'];
+        } else {
+            $preloadedUnique = null;
+            $preloadedExisting = $this->preloadChunkExisting($config, $chunk);
+        }
+
+        foreach ($chunk as $item) {
+            $rowNumber = $item['row_number'];
+            $data = $item['data'];
+            $pendingDelivery = null;
+
+            DB::beginTransaction();
+            try {
+                $deferred = $this->processGenericRow(
+                    $config,
+                    $data,
+                    $actor,
+                    $csvEmployeeCodes,
+                    $preloadedDeps,
+                    $preloadedExisting,
+                    $preloadedRoles,
+                    $preloadedUnique
+                );
+                if (is_array($deferred) && isset($deferred['pending_delivery'])) {
+                    $pendingDelivery = $deferred['pending_delivery'];
+                } elseif ($deferred !== null) {
+                    $deferredManagers[] = $deferred;
+                }
+                DB::commit();
+                $successful++;
+            } catch (\Throwable $e) {
+                DB::rollBack();
+                if ($e instanceof \App\Exceptions\PrivilegeEscalationException) {
+                    // After the row's rollback, so the audit row is kept.
+                    $e->audit(['source' => 'bulk_import', 'row' => $rowNumber]);
+                }
+                $failed++;
+                $failedRowsByNumber[$rowNumber] = $item['raw'];
+                $errors[] = [
+                    'row' => $rowNumber,
+                    'field' => $this->inferErrorField($e->getMessage(), $config),
+                    'reason' => $e->getMessage(),
+                    'error' => $e->getMessage(),
+                ];
+                continue;
+            }
+
+            if ($pendingDelivery !== null) {
+                app(\App\Services\Auth\PasswordSecurityService::class)->deliverTemporaryPassword(
+                    $pendingDelivery['user'],
+                    $pendingDelivery['password'],
+                    false,
+                    $actor
+                );
+            }
+        }
+    }
+
+    /**
+     * @return array<string, array{by_code: array<string, mixed>, by_id: array<int, mixed>}>
+     */
+    protected function preloadChunkDependencies(string $table, array $config, array $chunk): array
+    {
+        $requestsByModel = [];
+        foreach ($config['dependencies'] ?? [] as $foreignKey => $dep) {
+            $depModel = $dep['model'];
+            $codeAttr = $dep['parent_code_attr'] ?? null;
+            $codeCol = $dep['code_column'] ?? null;
+            $aliasCol = $dep['alias_code'] ?? null;
+
+            if (! isset($requestsByModel[$depModel])) {
+                $requestsByModel[$depModel] = ['code_attr' => $codeAttr, 'codes' => [], 'ids' => []];
+            }
+
+            foreach ($chunk as $item) {
+                $data = $item['data'];
+                $codeVal = ($codeCol && ! empty($data[$codeCol])) ? trim((string) $data[$codeCol])
+                    : (($aliasCol && ! empty($data[$aliasCol])) ? trim((string) $data[$aliasCol]) : null);
+                if ($codeVal !== null) {
+                    $requestsByModel[$depModel]['codes'][] = $codeVal;
+                } elseif (! empty($data[$foreignKey]) && is_numeric($data[$foreignKey]) && (int) $data[$foreignKey] > 0) {
+                    $requestsByModel[$depModel]['ids'][] = (int) $data[$foreignKey];
+                }
+            }
+        }
+
+        $preloaded = [];
+        foreach ($requestsByModel as $depModel => $req) {
+            $codes = array_values(array_unique($req['codes']));
+            $ids = array_values(array_unique($req['ids']));
+            $preloaded[$depModel] = ['by_code' => [], 'by_id' => []];
+            if ($codes === [] && $ids === []) {
+                continue;
+            }
+
+            $query = $depModel::query();
+            if ($table === 'branches' && $depModel === OrgRegion::class) {
+                $query->with('zone.province');
+            }
+
+            $codeAttr = $req['code_attr'];
+            $query->where(function ($q) use ($codeAttr, $codes, $ids) {
+                if ($codeAttr && $codes !== []) {
+                    $q->whereIn($codeAttr, $codes);
+                }
+                if ($ids !== []) {
+                    if ($codeAttr && $codes !== []) {
+                        $q->orWhereIn('id', $ids);
+                    } else {
+                        $q->whereIn('id', $ids);
+                    }
+                }
+            });
+
+            foreach ($query->get() as $record) {
+                $preloaded[$depModel]['by_id'][$record->id] = $record;
+                if ($codeAttr && isset($record->{$codeAttr})) {
+                    $preloaded[$depModel]['by_code'][strtolower((string) $record->{$codeAttr})] = $record;
+                }
+            }
+        }
+
+        return $preloaded;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    protected function preloadChunkExisting(array $config, array $chunk): array
+    {
+        $modelClass = $config['model'];
+        $uKey = $config['unique_key'];
+        $keys = [];
+        foreach ($chunk as $item) {
+            $val = $item['data'][$uKey] ?? null;
+            if ($val !== null && $val !== '') {
+                $keys[] = $val;
+            }
+        }
+        $keys = array_values(array_unique($keys));
+        if ($keys === []) {
+            return [];
+        }
+
+        $existing = [];
+        foreach ($modelClass::whereIn($uKey, $keys)->get() as $record) {
+            $existing[strtolower((string) $record->{$uKey})] = $record;
+        }
+
+        return $existing;
+    }
+
+    /**
+     * @return array{emp_codes: array<string, int>, id_docs: array<string, int>, emp_emails: array<string, int>, emp_phones: array<string, int>, user_emails: array<string, string|null>}
+     */
+    protected function preloadEmployeeUnique(array $chunk): array
+    {
+        $emails = [];
+        $phones = [];
+        $idNumbers = [];
+        $empCodes = [];
+        foreach ($chunk as $item) {
+            $d = $item['data'];
+            if (! empty($d['employee_code'])) {
+                $empCodes[] = $d['employee_code'];
+            }
+            if (! empty($d['email'])) {
+                $emails[] = $d['email'];
+            }
+            if (! empty($d['phone_primary'])) {
+                $norm = \App\Services\User\SriLankaPhoneNormalizer::normalize((string) $d['phone_primary']);
+                if ($norm) {
+                    $phones[] = $norm;
+                }
+            }
+            if (! empty($d['id_number'])) {
+                $idNumbers[] = $d['id_number'];
+            }
+        }
+        $empCodes = array_values(array_unique($empCodes));
+        $emails = array_values(array_unique($emails));
+        $phones = array_values(array_unique($phones));
+        $idNumbers = array_values(array_unique($idNumbers));
+
+        $map = ['existing_by_code' => [], 'emp_codes' => [], 'id_docs' => [], 'emp_emails' => [], 'emp_phones' => [], 'user_emails' => []];
+        if ($empCodes !== [] || $emails !== [] || $phones !== [] || $idNumbers !== []) {
+            $existing = Employee::query()
+                ->where(function ($q) use ($empCodes, $emails, $phones, $idNumbers) {
+                    if ($empCodes !== []) {
+                        $q->whereIn('employee_code', $empCodes);
+                    }
+                    if ($emails !== []) {
+                        $q->orWhereIn('email', $emails);
+                    }
+                    if ($phones !== []) {
+                        $q->orWhereIn('phone_primary', $phones);
+                    }
+                    if ($idNumbers !== []) {
+                        $q->orWhereIn('id_number', $idNumbers);
+                    }
+                })
+                ->get();
+
+            foreach ($existing as $emp) {
+                $codeKey = strtolower((string) $emp->employee_code);
+                $map['existing_by_code'][$codeKey] = $emp;
+                $map['emp_codes'][$codeKey] = $emp->id;
+                if (! empty($emp->id_number)) {
+                    $map['id_docs'][strtolower(($emp->id_type ?? 'nic') . '|' . $emp->id_number)] = $emp->id;
+                }
+                if (! empty($emp->email)) {
+                    $map['emp_emails'][strtolower((string) $emp->email)] = $emp->id;
+                }
+                if (! empty($emp->phone_primary)) {
+                    $map['emp_phones'][$emp->phone_primary] = $emp->id;
+                }
+            }
+        }
+
+        if ($emails !== []) {
+            foreach (User::withTrashed()->whereIn('email', $emails)->get(['email', 'employee_code']) as $u) {
+                if (! empty($u->email)) {
+                    $map['user_emails'][strtolower((string) $u->email)] = $u->employee_code;
+                }
+            }
+        }
+
+        return $map;
+    }
+
+    /**
+     * Process single row using Vector's configuration and strict *_code / foreign key validation.
+     */
+    protected function processGenericRow(
+        array $config,
+        array $data,
+        User $actor,
+        array $csvEmployeeCodes = [],
+        ?array $preloadedDeps = null,
+        ?array $preloadedExisting = null,
+        ?array $preloadedRoles = null,
+        ?array $preloadedUnique = null
+    ): ?array {
+        $modelClass = $config['model'];
+        $uniqueKeyField = $config['unique_key'];
+
+        if (! isset($data[$uniqueKeyField]) || $data[$uniqueKeyField] === '') {
+            if (isset($data['id']) && $data['id'] !== '') {
+                $uniqueKeyField = 'id';
+            }
+        }
+
+        if (! isset($data[$uniqueKeyField]) || $data[$uniqueKeyField] === '') {
+            throw new \Exception("Missing unique identifier '{$uniqueKeyField}' in row data.");
+        }
+
+        // R2: Code-first foreign key resolution with numeric ID fallback
+        $resolvedCodes = [];
+        $deferredManagerCode = null;
+        $resolvedRegion = null;
+        $resolvedDesignation = null;
+
+        if (isset($config['dependencies'])) {
+            foreach ($config['dependencies'] as $foreignKey => $dep) {
+                $codeCol = $dep['code_column'] ?? null;
+                $aliasCol = $dep['alias_code'] ?? null;
+                $codeVal = ($codeCol && ! empty($data[$codeCol])) ? trim((string) $data[$codeCol])
+                    : (($aliasCol && ! empty($data[$aliasCol])) ? trim((string) $data[$aliasCol]) : null);
+
+                if ($codeVal !== null) {
+                    if ($modelClass === Employee::class && $foreignKey === 'reporting_manager_id') {
+                        if (strcasecmp($codeVal, (string) $data['employee_code']) === 0) {
+                            throw new \Exception('An employee cannot be their own reporting_manager_code.');
+                        }
+                        $parentModel = $preloadedDeps !== null
+                            ? ($preloadedDeps[Employee::class]['by_code'][strtolower($codeVal)] ?? null)
+                            : Employee::where('employee_code', $codeVal)->first();
+                        if (! $parentModel) {
+                            if (isset($csvEmployeeCodes[strtoupper($codeVal)])) {
+                                $deferredManagerCode = $codeVal;
+                                $data[$foreignKey] = null;
+                                continue;
+                            }
+                            throw new \Exception("Missing dependency: reporting_manager_code '{$codeVal}' does not exist.");
+                        }
+                    } else {
+                        $parentModel = $preloadedDeps !== null
+                            ? ($preloadedDeps[$dep['model']]['by_code'][strtolower($codeVal)] ?? null)
+                            : $dep['model']::where($dep['parent_code_attr'], $codeVal)->first();
+                        if (! $parentModel) {
+                            $errCol = $codeCol ?: $foreignKey;
+                            throw new \Exception("Missing dependency: {$errCol} '{$codeVal}' does not exist.");
+                        }
+                    }
+
+                    $data[$foreignKey] = $parentModel->id;
+                    if ($codeCol && ! empty($dep['parent_code_attr'])) {
+                        $resolvedCodes[$codeCol] = $parentModel->{$dep['parent_code_attr']};
+                    }
+                    if ($modelClass === OrgBranch::class && $foreignKey === 'region_id') {
+                        $resolvedRegion = $parentModel;
+                    }
+                    if ($modelClass === Employee::class && $foreignKey === 'designation_id') {
+                        $resolvedDesignation = $parentModel;
+                    }
+                } elseif (! empty($data[$foreignKey])) {
+                    if (! is_numeric($data[$foreignKey]) || (int) $data[$foreignKey] <= 0) {
+                        throw new \Exception("Invalid foreign key reference: {$foreignKey} with ID '{$data[$foreignKey]}' does not exist in database.");
+                    }
+                    $idVal = (int) $data[$foreignKey];
+                    $parentModel = $preloadedDeps !== null
+                        ? ($preloadedDeps[$dep['model']]['by_id'][$idVal] ?? null)
+                        : $dep['model']::where('id', $idVal)->first();
+                    if (! $parentModel) {
+                        throw new \Exception("Invalid foreign key reference: {$foreignKey} with ID '{$idVal}' does not exist in database.");
+                    }
+                    $data[$foreignKey] = $idVal;
+                    if ($codeCol && ! empty($dep['parent_code_attr'])) {
+                        $resolvedCodes[$codeCol] = $parentModel->{$dep['parent_code_attr']};
+                    }
+                    if ($modelClass === OrgBranch::class && $foreignKey === 'region_id') {
+                        $resolvedRegion = $parentModel;
+                    }
+                    if ($modelClass === Employee::class && $foreignKey === 'designation_id') {
+                        $resolvedDesignation = $parentModel;
+                    }
+                } elseif (! empty($dep['required'])) {
+                    $errCol = $codeCol ?: $foreignKey;
+                    throw new \Exception("Missing required dependency: {$errCol} is required.");
+                }
+            }
+        }
+
+        // Auto-derive branch zone_id and province_id from resolved region when omitted
+        if ($modelClass === OrgBranch::class && $resolvedRegion) {
+            $resolvedRegion->loadMissing('zone.province');
+            if (empty($data['zone_id'])) {
+                $data['zone_id'] = $resolvedRegion->zonal_id ?? $resolvedRegion->zone?->id;
+            }
+            if (empty($data['province_id'])) {
+                $data['province_id'] = $resolvedRegion->zone?->province_id ?? $resolvedRegion->zone?->province?->id;
+            }
+        }
+
+        // R1 + R4 + D1: Shared core employee validation (mandatory fields, NIC, hierarchy, reporting_manager)
+        if ($modelClass === Employee::class) {
+            if (empty($data['start_date']) && ! empty($data['joined_at'])) {
+                $data['start_date'] = substr((string) $data['joined_at'], 0, 10);
+            }
+            $data = \App\Support\CoreValidationRules::deriveFullNameAndInitials($data);
+
+            $preloadedHierarchy = null;
+            if ($preloadedDeps !== null) {
+                $preloadedHierarchy = [
+                    OrgDesignation::class => $preloadedDeps[OrgDesignation::class]['by_code'] ?? [],
+                    OrgZone::class => $preloadedDeps[OrgZone::class]['by_code'] ?? [],
+                    OrgRegion::class => $preloadedDeps[OrgRegion::class]['by_code'] ?? [],
+                    OrgBranch::class => $preloadedDeps[OrgBranch::class]['by_code'] ?? [],
+                ];
+            }
+
+            $existingEmployeeId = $preloadedExisting[strtolower((string) $data['employee_code'])]->id ?? null;
+
+            $coreErrors = \App\Support\CoreValidationRules::validateEmployeeCore(
+                array_merge($data, $resolvedCodes),
+                $deferredManagerCode !== null,
+                $preloadedHierarchy,
+                $existingEmployeeId,
+                $preloadedUnique
+            );
+            if (! empty($coreErrors)) {
+                $firstMsg = reset($coreErrors);
+                throw new \Exception($firstMsg);
+            }
+        }
+
+        $allowedFields = $config['fillable'];
+        if (! in_array($uniqueKeyField, $allowedFields, true)) {
+            $allowedFields[] = $uniqueKeyField;
+        }
+
+        // Special handling for Users (matches Vector + GIAM Spatie web guard & grant authority)
+        if ($modelClass === User::class) {
+            $preloadedEmployee = null;
+            if ($preloadedDeps !== null && isset($preloadedDeps[Employee::class])) {
+                $empCode = $resolvedCodes['employee_code'] ?? ($data['employee_code'] ?? null);
+                if (! empty($empCode)) {
+                    $preloadedEmployee = $preloadedDeps[Employee::class]['by_code'][strtolower((string) $empCode)] ?? null;
+                } elseif (! empty($data['employee_id'])) {
+                    $preloadedEmployee = $preloadedDeps[Employee::class]['by_id'][(int) $data['employee_id']] ?? null;
+                }
+            }
+
+            $allowedRoleNames = $preloadedRoles !== null
+                ? array_keys($preloadedRoles)
+                : Role::where('guard_name', 'web')->orderBy('name')->pluck('name')->all();
+
+            $existingUserForCore = $preloadedExisting !== null
+                ? ($preloadedExisting[strtolower((string) ($data[$uniqueKeyField] ?? ''))] ?? null)
+                : null;
+
+            $coreUserErrors = \App\Support\CoreValidationRules::validateUserCore(
+                array_merge($data, $resolvedCodes),
+                $preloadedEmployee,
+                $existingUserForCore?->id,
+                $allowedRoleNames
+            );
+            if (! empty($coreUserErrors)) {
+                throw new \Exception(reset($coreUserErrors));
+            }
+
+            $roleName = $data['role'] ?? null;
+            $canonicalRoleName = null;
+            if ($roleName !== null && trim((string) $roleName) !== '') {
+                $roleTrimmed = trim((string) $roleName);
+                $targetRole = null;
+                if ($preloadedRoles !== null) {
+                    foreach ($preloadedRoles as $rName => $rModel) {
+                        if (strcasecmp((string) $rName, $roleTrimmed) === 0) {
+                            $targetRole = $rModel;
+                            break;
+                        }
+                    }
+                } else {
+                    $targetRole = Role::whereRaw('LOWER(name) = ?', [strtolower($roleTrimmed)])
+                        ->where('guard_name', 'web')
+                        ->first();
+                }
+                if (! $targetRole) {
+                    throw new \Exception("Role '{$roleName}' does not exist. Allowed roles: " . implode(', ', $allowedRoleNames) . '.');
+                }
+                $canonicalRoleName = $targetRole->name;
+                $this->grantAuthorityService->validateRoleAssignment($actor, collect([$targetRole]));
+            }
+
+            $filteredData = array_intersect_key($data, array_flip($allowedFields));
+            if (array_key_exists('email', $filteredData) && trim((string) $filteredData['email']) === '') {
+                $filteredData['email'] = null;
+            }
+            $uValKey = strtolower((string) $filteredData[$uniqueKeyField]);
+            $existingUser = $preloadedExisting !== null
+                ? ($preloadedExisting[$uValKey] ?? null)
+                : User::where($uniqueKeyField, $filteredData[$uniqueKeyField])->first();
+            if ($existingUser) {
+                // A row for an existing username edits that account: same rule as the user page
+                $this->grantAuthorityService->authorizeUserChange(
+                    $actor, $existingUser, 'USER_UPDATE', ($filteredData['user_type'] ?? null) === 'admin'
+                );
+            }
+            $rawPassword = null;
+            if (! $existingUser) {
+                $securityService = app(\App\Services\Auth\PasswordSecurityService::class);
+                $isTemp = empty($data['password']);
+                if (! $isTemp) {
+                    // A password given in the file must meet the same policy as the user page
+                    $securityService->enforcePasswordPolicy((string) $data['password']);
+                }
+                $rawPassword = ! $isTemp
+                    ? (string) $data['password']
+                    : (empty($filteredData['email'])
+                        ? $securityService->generateSmsTemporaryPassword()
+                        : $securityService->generateTemporaryPassword());
+                $filteredData['password'] = Hash::make($rawPassword);
+                $filteredData['must_change_password'] = $isTemp || ! empty($data['must_change_password']);
+                $filteredData['temp_password_expires_at'] = $filteredData['must_change_password'] ? now()->addHours(72) : null;
+            }
+
+            foreach ($resolvedCodes as $codeCol => $codeVal) {
+                $filteredData[$codeCol] = $codeVal;
+            }
+
+            try {
+                if ($preloadedExisting !== null) {
+                    if ($existingUser) {
+                        $existingUser->update($filteredData);
+                        $user = $existingUser;
+                    } else {
+                        $user = User::create($filteredData);
+                    }
+                } else {
+                    $user = User::updateOrCreate(
+                        [$uniqueKeyField => $filteredData[$uniqueKeyField]],
+                        $filteredData
+                    );
+                }
+            } catch (QueryException $e) {
+                $this->rethrowQueryException($e);
+            }
+
+            if ($canonicalRoleName !== null) {
+                $user->syncRoles([$canonicalRoleName]);
+            }
+
+            if (! $existingUser && $user->must_change_password && $rawPassword !== null) {
+                return ['pending_delivery' => ['user' => $user, 'password' => $rawPassword]];
+            }
+
+            return null;
+        }
+
+        $filteredData = array_intersect_key($data, array_flip($allowedFields));
+        if ($modelClass === OrgDesignation::class && array_key_exists('order_weight', $filteredData) && $filteredData['order_weight'] === null) {
+            unset($filteredData['order_weight']);
+        }
+        foreach ($resolvedCodes as $codeCol => $codeVal) {
+            $filteredData[$codeCol] = $codeVal;
+        }
+
+        try {
+            if ($preloadedExisting !== null) {
+                $uValKey = strtolower((string) $filteredData[$uniqueKeyField]);
+                $existingModel = $preloadedExisting[$uValKey] ?? null;
+                if ($existingModel) {
+                    $existingModel->update($filteredData);
+                    $model = $existingModel;
+                } else {
+                    $model = $modelClass::create($filteredData);
+                }
+            } else {
+                $model = $modelClass::updateOrCreate(
+                    [$uniqueKeyField => $filteredData[$uniqueKeyField]],
+                    $filteredData
+                );
+            }
+        } catch (QueryException $e) {
+            $this->rethrowQueryException($e);
+        }
+
+        if ($modelClass === Employee::class && $deferredManagerCode !== null) {
+            return ['employee_id' => $model->id, 'manager_code' => $deferredManagerCode];
+        }
+
+        return null;
+    }
+
+    protected function rethrowQueryException(QueryException $e): never
+    {
+        if ($e->getCode() === '23000') {
+            $driverCode = $e->errorInfo[1] ?? null;
+            if ($driverCode === 1062) {
+                throw new \Exception('Duplicate unique field value: '.$e->getMessage());
+            }
+            if ($driverCode === 1048) {
+                throw new \Exception('Missing required field: '.$e->getMessage());
+            }
+            throw new \Exception('Database foreign key integrity constraint violation. Please check that referenced parent IDs exist.');
+        }
+
+        throw $e;
+    }
+
+    protected function inferErrorField(string $message, array $config): string
+    {
+        if (isset($config['dependencies'])) {
+            foreach ($config['dependencies'] as $fk => $dep) {
+                if (! empty($dep['code_column']) && str_contains($message, $dep['code_column'])) {
+                    return $dep['code_column'];
+                }
+                if (str_contains($message, $fk)) {
+                    return $fk;
+                }
+            }
+        }
+        if (str_contains($message, $config['unique_key'])) {
+            return $config['unique_key'];
+        }
+        foreach (['id_number', 'date_of_birth', 'department_code', 'reporting_manager_code', 'employee_type', 'id_type', 'start_date', 'province_code', 'zonal_code', 'region_code', 'designation_code', 'employee_code', 'user_type', 'username', 'name'] as $f) {
+            if (str_contains($message, $f)) {
+                return $f;
+            }
+        }
+        if (str_contains(strtolower($message), 'email')) {
+            return 'email';
+        }
+        if (str_contains(strtolower($message), 'role')) {
+            return 'role';
+        }
+
+        return 'row';
     }
 
     protected function formatResult(int $successful, int $failed, array $errors): array
@@ -1079,9 +1271,118 @@ class BulkImportService
                 'total' => $successful + $failed,
                 'successful' => $successful,
                 'failed' => $failed,
+                'total_errors' => count($errors),
             ],
-            'errors' => $errors,
+            'errors' => array_slice($errors, 0, 500),
+            'all_errors' => $errors,
         ];
+    }
+
+    /**
+     * Generate a sanitized, downloadable error-report CSV in private storage preserving original CSV columns.
+     */
+    protected function generateErrorReportCsv(string $jobUuid, string $entity, array $parsedRowsByNumber, array $errors): ?string
+    {
+        if (empty($errors)) {
+            return null;
+        }
+
+        $dir = storage_path('app/private/import_errors');
+        if (! is_dir($dir)) {
+            mkdir($dir, 0755, true);
+        }
+
+        $path = $dir . '/' . $jobUuid . '.csv';
+        $handle = fopen($path, 'w');
+        if ($handle === false) {
+            return null;
+        }
+
+        fprintf($handle, chr(0xEF) . chr(0xBB) . chr(0xBF));
+
+        $sensitiveKeys = ['password', 'password_confirmation', 'token', 'secret', 'api_key', 'client_secret'];
+        $firstRow = reset($parsedRowsByNumber);
+        $originalHeaders = is_array($firstRow) ? array_keys($firstRow) : [];
+        $safeOriginalHeaders = array_values(array_filter(
+            $originalHeaders,
+            fn ($k) => ! in_array(strtolower((string) $k), $sensitiveKeys, true)
+        ));
+
+        $reportHeaders = array_merge([
+            'original_row_number',
+            'record_identifier',
+            'field_name',
+            'error_code',
+            'error_reason',
+            'expected_value',
+            'provided_value',
+            'resolution_guidance',
+        ], $safeOriginalHeaders);
+
+        fputcsv($handle, $reportHeaders);
+
+        foreach ($errors as $err) {
+            $rowNum = (int) ($err['row'] ?? 0);
+            $rawRow = $parsedRowsByNumber[$rowNum] ?? [];
+
+            $identifier = $rawRow['employee_code']
+                ?? $rawRow['username']
+                ?? $rawRow['code']
+                ?? $rawRow['email']
+                ?? '';
+
+            $field = (string) ($err['field'] ?? 'row');
+            $reason = (string) ($err['reason'] ?? $err['error'] ?? 'Validation failed');
+            $expected = (string) ($err['expected'] ?? '');
+
+            $errorCode = match (true) {
+                str_contains(strtolower($reason), 'foreign key') || str_contains(strtolower($reason), 'does not exist') => 'INVALID_FOREIGN_KEY',
+                str_contains(strtolower($reason), 'duplicate') => 'DUPLICATE_RECORD',
+                str_contains(strtolower($reason), 'privilege') => 'PRIVILEGE_ESCALATION',
+                str_contains(strtolower($reason), 'missing') || str_contains(strtolower($reason), 'required') => 'MISSING_REQUIRED_FIELD',
+                default => 'VALIDATION_ERROR',
+            };
+
+            $provided = $rawRow[$field] ?? '';
+            if (in_array(strtolower($field), array_merge($sensitiveKeys, ['id_number']), true) && $provided !== '') {
+                $provided = '[REDACTED]';
+            }
+
+            $guidance = match ($errorCode) {
+                'INVALID_FOREIGN_KEY' => 'Provide an existing parent database ID in the foreign key column.',
+                'DUPLICATE_RECORD' => 'Remove duplicate row or ensure unique columns do not collide with another record.',
+                'MISSING_REQUIRED_FIELD' => 'Populate the mandatory field with a valid value and re-upload.',
+                'PRIVILEGE_ESCALATION' => 'Assign a role within your grant authority.',
+                default => 'Correct the invalid field and re-upload the row.',
+            };
+
+            $baseCells = [
+                $rowNum,
+                $identifier,
+                $field,
+                $errorCode,
+                $reason,
+                $expected,
+                $provided,
+                $guidance,
+            ];
+
+            $origCells = [];
+            foreach ($safeOriginalHeaders as $col) {
+                $val = $rawRow[$col] ?? '';
+                if (strtolower($col) === 'id_number' && $val !== '') {
+                    $val = '[REDACTED]';
+                }
+                $origCells[] = $val;
+            }
+
+            $sanitizedRow = \App\Services\Report\CsvReportGenerator::sanitizeCsvRow(array_merge($baseCells, $origCells));
+            fputcsv($handle, $sanitizedRow);
+        }
+
+        fclose($handle);
+
+        return $path;
     }
 
     protected function logBatchAudit(string $action, string $entityType, int $successful, int $failed, int $total, User $actor): void
@@ -1101,19 +1402,14 @@ class BulkImportService
         );
     }
 
-    protected function validateFile(UploadedFile $file): void
+    protected function validateFile(UploadedFile|string $file): void
     {
-        if (! $file->isValid()) {
-            throw new HttpException(422, 'Uploaded file is corrupted or failed to upload.');
-        }
-
-        $extension = strtolower($file->getClientOriginalExtension());
-        if ($extension !== 'csv' && $extension !== 'txt') {
-            throw new HttpException(422, 'Only .csv or .txt files are supported.');
-        }
-
-        if ($file->getSize() > 20 * 1024 * 1024) {
-            throw new HttpException(422, 'CSV file exceeds maximum allowed size of 20MB.');
+        if ($file instanceof UploadedFile) {
+            if (! $file->isValid()) {
+                throw new HttpException(422, 'Uploaded file is corrupted or failed to upload.');
+            }
+        } elseif (! file_exists($file) || ! is_readable($file)) {
+            throw new HttpException(422, 'Queued import source file could not be read.');
         }
     }
 }

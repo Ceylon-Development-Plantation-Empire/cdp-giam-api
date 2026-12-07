@@ -57,7 +57,7 @@ class AuditLogController extends Controller
             });
         }
 
-        $perPage = min(max($request->integer('per_page', 20), 1), 100);
+        $perPage = $this->perPage($request, 20);
         $logs = $query->paginate($perPage);
 
         return AuditLogResource::collection($logs);

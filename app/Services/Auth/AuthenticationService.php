@@ -20,9 +20,23 @@ use Symfony\Component\HttpKernel\Exception\HttpException;
  */
 class AuthenticationService
 {
+    // Pre-computed bcrypt hash used for constant-time verification when user is not found.
+    private const DUMMY_BCRYPT_HASH = '$2y$12$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi';
+
+    // Lockout never shorter than this, whatever LOGIN_LOCKOUT_SECONDS says (#17).
+    public const MIN_LOCKOUT_SECONDS = 60;
+
     public function __construct(
         protected AuditLoggerService $auditLogger
     ) {}
+
+    /**
+     * Lockout duration in seconds, never below MIN_LOCKOUT_SECONDS (also when config is changed at runtime).
+     */
+    public static function lockoutSeconds(): int
+    {
+        return max(self::MIN_LOCKOUT_SECONDS, (int) config('auth.lockout_seconds', 900));
+    }
 
     /**
      * Authenticate a principal via username or email with exponential brute-force lockout protection.
@@ -43,6 +57,8 @@ class AuthenticationService
             ->first();
 
         if (! $user) {
+            Hash::check($password, self::DUMMY_BCRYPT_HASH);
+
             // Log unauthenticated failed attempt
             $this->auditLogger->log(
                 action: 'LOGIN_FAILED',
@@ -94,7 +110,7 @@ class AuthenticationService
         if (! Hash::check($password, $user->password)) {
             $newAttempts = $user->failed_login_attempts + 1;
             $lockoutUntil = null;
-            $lockoutSeconds = (int) config('auth.lockout_seconds', 900);
+            $lockoutSeconds = self::lockoutSeconds();
 
             if ($newAttempts >= 5) {
                 $lockoutUntil = now()->addSeconds($lockoutSeconds);
@@ -168,6 +184,22 @@ class AuthenticationService
             );
 
             throw new HttpException(403, 'Your login access is currently disabled. Please contact system administration.');
+        }
+
+        if ($user->must_change_password && $user->temp_password_expires_at && $user->temp_password_expires_at->isPast()) {
+            $this->auditLogger->log(
+                action: 'LOGIN_BLOCKED',
+                entityType: 'User',
+                entityId: (string) $user->id,
+                beforeData: null,
+                afterData: null,
+                status: 'WARNING',
+                metadata: ['reason' => 'Temporary password expired'],
+                actorUserId: $user->id,
+                request: $request
+            );
+
+            throw new HttpException(403, 'Your temporary password has expired. Please contact HR for a new temporary password.');
         }
 
         // 5. Successful Login

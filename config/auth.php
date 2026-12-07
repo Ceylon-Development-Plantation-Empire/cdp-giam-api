@@ -119,9 +119,11 @@ return [
     |
     | Defines the lockout duration in seconds applied after repeated failed
     | login attempts. In production, this defaults to 900 seconds (15 mins).
+    | Minimum 60 seconds: smaller values are raised to 60, and a value that is
+    | not a whole number (e.g. "15m") falls back to 900.
     |
     */
 
-    'lockout_seconds' => env('LOGIN_LOCKOUT_SECONDS', 900),
+    'lockout_seconds' => max(60, (int) (ctype_digit((string) env('LOGIN_LOCKOUT_SECONDS', 900)) ? env('LOGIN_LOCKOUT_SECONDS', 900) : 900)),
 
 ];

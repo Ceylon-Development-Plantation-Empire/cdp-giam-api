@@ -112,8 +112,7 @@
                 <th style="width: 12%;">Department</th>
                 <th style="width: 10%;">Project</th>
                 <th style="width: 8%;">Status</th>
-                <th style="width: 25%;">Assigned Roles</th>
-                <th style="width: 20%;">Direct Permissions</th>
+                <th style="width: 45%;">Assigned Role</th>
             </tr>
         </thead>
         <tbody>
@@ -147,13 +146,10 @@
                     <td>
                         {{ $access->roles->pluck('name')->implode(', ') ?: 'None' }}
                     </td>
-                    <td>
-                        {{ $access->permissions->pluck('name')->implode(', ') ?: 'None' }}
-                    </td>
                 </tr>
             @empty
                 <tr>
-                    <td colspan="7" style="text-align: center; padding: 20px; color: #94a3b8;">
+                    <td colspan="6" style="text-align: center; padding: 20px; color: #94a3b8;">
                         No access records match the selected filter criteria.
                     </td>
                 </tr>

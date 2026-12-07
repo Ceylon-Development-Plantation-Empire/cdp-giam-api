@@ -4,7 +4,6 @@ namespace App\Services\Access;
 
 use App\Exceptions\OptimisticLockException;
 use App\Models\Project;
-use App\Models\ProjectPermission;
 use App\Models\ProjectRole;
 use App\Models\SyncJob;
 use App\Models\User;
@@ -40,14 +39,14 @@ class ProjectAccessAssignmentService
     ) {}
 
     /**
-     * Assign or re-grant project access with validated project-specific roles and permissions.
+     * Assign or re-grant project access with exactly one validated project role.
+     * GIAM stores only the role mapping; projects own and enforce permissions.
      * Writes UserProjectAccess in PENDING status, registers transactional outbox SyncJob (PENDING),
      * and dispatches \App\Jobs\ExecuteSyncJob after transaction commit.
      *
      * @param User $user
      * @param int $projectId
      * @param array<int> $roleIds
-     * @param array<int> $permissionIds
      * @param User $actor
      * @param int|null $expectedVersion
      * @return UserProjectAccess
@@ -58,7 +57,6 @@ class ProjectAccessAssignmentService
         User $user,
         int $projectId,
         array $roleIds,
-        array $permissionIds,
         User $actor,
         ?int $expectedVersion = null
     ): UserProjectAccess {
@@ -81,55 +79,34 @@ class ProjectAccessAssignmentService
             throw new HttpException(422, "Cannot assign access: Project [{$project->code}] synchronization is disabled.");
         }
 
-        // 3. Authoritative Backend Validation: Roles must exist, be active, and belong to specified project
-        if (! empty($roleIds)) {
-            $uniqueRoleIds = array_values(array_unique($roleIds));
-            $roles = ProjectRole::whereIn('id', $uniqueRoleIds)->get();
+        // 3. Authoritative Backend Validation: exactly one role per project access (no role = no access).
+        //    The role must exist, be active, and belong to the specified project.
+        if (empty(array_filter($roleIds, fn ($id) => $id !== null && $id !== ''))) {
+            throw new HttpException(422, 'A project role is required. Every project access must have exactly one role.');
+        }
+        $uniqueRoleIds = array_values(array_unique($roleIds));
+        if (count($uniqueRoleIds) > 1) {
+            throw new HttpException(422, 'Only one role may be assigned per project access.');
+        }
+        $roles = ProjectRole::whereIn('id', $uniqueRoleIds)->get();
 
-            if ($roles->count() !== count($uniqueRoleIds)) {
-                throw new HttpException(422, 'One or more selected roles do not exist in the catalog.');
-            }
-
-            foreach ($roles as $role) {
-                if ((int) $role->project_id !== (int) $project->id) {
-                    throw new HttpException(
-                        422,
-                        "Cross-project isolation violation: Role [{$role->name}] (ID: {$role->id}) does not belong to project [{$project->code}]."
-                    );
-                }
-
-                if (! $role->is_active) {
-                    throw new HttpException(
-                        422,
-                        "Cannot assign inactive role [{$role->name}] (ID: {$role->id}) for project [{$project->code}]."
-                    );
-                }
-            }
+        if ($roles->count() !== count($uniqueRoleIds)) {
+            throw new HttpException(422, 'One or more selected roles do not exist in the catalog.');
         }
 
-        // Strict Cross-Project Isolation: Permissions must exist, be active, and belong to specified project
-        if (! empty($permissionIds)) {
-            $uniquePermIds = array_values(array_unique($permissionIds));
-            $perms = ProjectPermission::whereIn('id', $uniquePermIds)->get();
-
-            if ($perms->count() !== count($uniquePermIds)) {
-                throw new HttpException(422, 'One or more selected permissions do not exist in the catalog.');
+        foreach ($roles as $role) {
+            if ((int) $role->project_id !== (int) $project->id) {
+                throw new HttpException(
+                    422,
+                    "Cross-project isolation violation: Role [{$role->name}] (ID: {$role->id}) does not belong to project [{$project->code}]."
+                );
             }
 
-            foreach ($perms as $perm) {
-                if ((int) $perm->project_id !== (int) $project->id) {
-                    throw new HttpException(
-                        422,
-                        "Cross-project isolation violation: Permission [{$perm->name}] (ID: {$perm->id}) does not belong to project [{$project->code}]."
-                    );
-                }
-
-                if (! $perm->is_active) {
-                    throw new HttpException(
-                        422,
-                        "Cannot assign inactive permission [{$perm->name}] (ID: {$perm->id}) for project [{$project->code}]."
-                    );
-                }
+            if (! $role->is_active) {
+                throw new HttpException(
+                    422,
+                    "Cannot assign inactive role [{$role->name}] (ID: {$role->id}) for project [{$project->code}]."
+                );
             }
         }
 
@@ -137,8 +114,7 @@ class ProjectAccessAssignmentService
         $projectedPayload = $this->dataProjectionService->project(
             user: $user,
             project: $project,
-            roleIds: $roleIds,
-            permissionIds: $permissionIds
+            roleIds: $roleIds
         );
 
         // 5. Transactional Atomicity: Mutate access and write outbox sync_jobs in ONE transaction
@@ -146,7 +122,6 @@ class ProjectAccessAssignmentService
             $user,
             $project,
             $roleIds,
-            $permissionIds,
             $actor,
             $expectedVersion,
             $projectedPayload
@@ -202,18 +177,6 @@ class ProjectAccessAssignmentService
             }
             $access->roles()->sync($syncRoles);
 
-            // Sync assigned permissions with external_permission_id pivot
-            $perms = ProjectPermission::whereIn('id', $permissionIds)->get();
-            $syncPerms = [];
-            foreach ($perms as $perm) {
-                $syncPerms[$perm->id] = [
-                    'external_permission_id' => $perm->external_permission_id,
-                    'is_granted' => true,
-                    'assigned_at' => now(),
-                ];
-            }
-            $access->permissions()->sync($syncPerms);
-
             // Write transactional outbox sync_jobs record
             $syncJob = SyncJob::create([
                 'idempotency_key' => (string) Str::uuid(),
@@ -243,7 +206,6 @@ class ProjectAccessAssignmentService
                     'user_id' => $user->id,
                     'project_id' => $project->id,
                     'roles_count' => count($roleIds),
-                    'permissions_count' => count($permissionIds),
                     'status' => 'PENDING',
                     'version' => $access->version,
                 ],
@@ -252,7 +214,7 @@ class ProjectAccessAssignmentService
                 actorUserId: $actor->id
             );
 
-            return $access->load(['project', 'roles', 'permissions']);
+            return $access->load(['project', 'roles']);
         });
     }
 
@@ -328,7 +290,7 @@ class ProjectAccessAssignmentService
                 actorUserId: $actor->id
             );
 
-            return $access->load(['project', 'roles', 'permissions']);
+            return $access->load(['project', 'roles']);
         });
     }
 }

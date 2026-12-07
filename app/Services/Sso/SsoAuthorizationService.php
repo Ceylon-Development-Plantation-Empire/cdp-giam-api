@@ -56,26 +56,7 @@ class SsoAuthorizationService
         ?string $codeChallengeMethod = 'S256',
         ?string $state = null
     ): array {
-        // 1. Validate user and linked employee active status
-        if (! $user->is_active || ! $user->can_login) {
-            throw new HttpException(403, 'User account is deactivated or login is disabled.');
-        }
-
-        if ($user->employee && ! $user->employee->is_active) {
-            throw new HttpException(403, 'Employee record is inactive.');
-        }
-
-        // 2. Strict PKCE method validation: Only S256 allowed if code challenge is provided
-        if ($codeChallenge !== null && $codeChallengeMethod !== 'S256') {
-            throw \Illuminate\Validation\ValidationException::withMessages([
-                'code_challenge_method' => ["Only the 'S256' code challenge method is permitted."],
-            ]);
-        }
-        if ($codeChallenge === null) {
-            $codeChallengeMethod = null;
-        }
-
-        // 3. Project status & SSO enablement
+        // 1. Project status, SSO enablement, and redirect_uri allowlist FIRST (before any 403 redirect)
         $project = Project::with('integration')->findOrFail($projectId);
         if ($project->status !== 'active') {
             throw new HttpException(422, "Project [{$project->code}] is not active.");
@@ -85,7 +66,6 @@ class SsoAuthorizationService
             throw new HttpException(422, "SSO is not enabled for project [{$project->code}].");
         }
 
-        // 4. Exact match against pre-registered redirect_uris allowlist
         $allowedUris = $project->integration->redirect_uris ?? [];
         if (! in_array($redirectUri, $allowedUris, true)) {
             throw \Illuminate\Validation\ValidationException::withMessages([
@@ -93,7 +73,26 @@ class SsoAuthorizationService
             ]);
         }
 
-        // 5. Verify user has ACTIVE project access
+        // 2. Validate user and linked employee active status
+        if (! $user->is_active || ! $user->can_login) {
+            throw new HttpException(403, 'User account is deactivated or login is disabled.');
+        }
+
+        if ($user->employee && ! $user->employee->is_active) {
+            throw new HttpException(403, 'Employee record is inactive.');
+        }
+
+        // 3. Strict PKCE method validation: Only S256 allowed if code challenge is provided
+        if ($codeChallenge !== null && $codeChallengeMethod !== 'S256') {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'code_challenge_method' => ["Only the 'S256' code challenge method is permitted."],
+            ]);
+        }
+        if ($codeChallenge === null) {
+            $codeChallengeMethod = null;
+        }
+
+        // 4. Verify user has ACTIVE project access
         $access = UserProjectAccess::where('user_id', $user->id)
             ->where('project_id', $project->id)
             ->first();
@@ -101,6 +100,11 @@ class SsoAuthorizationService
         if (! $access || $access->status !== 'ACTIVE') {
             $status = $access ? $access->status : 'NOT_ASSIGNED';
             throw new HttpException(403, "Access denied: User does not have ACTIVE access to project [{$project->code}]. Current status: {$status}.");
+        }
+
+        // No current role in a project = no access. A role the project removed (inactive after catalog sync) does not count.
+        if (! $access->roles()->where('is_active', true)->exists()) {
+            throw new HttpException(403, "Access denied: No current role is assigned for project [{$project->code}].");
         }
 
         // 6. Generate single-use authorization code
@@ -113,7 +117,7 @@ class SsoAuthorizationService
             'project_id' => $project->id,
             'redirect_uri' => $redirectUri,
             'code_challenge' => $codeChallenge,
-            'code_challenge_method' => 'S256',
+            'code_challenge_method' => $codeChallengeMethod ?? 'S256',
             'expires_at' => now()->addSeconds(60),
             'used_at' => null,
         ]);
@@ -160,7 +164,7 @@ class SsoAuthorizationService
      */
     public function exchangeCodeForToken(
         string $code,
-        ?string $codeVerifier = null,
+        ?string $codeVerifier,
         string $clientId,
         string $clientSecret,
         string $clientIp
@@ -253,7 +257,7 @@ class SsoAuthorizationService
             }
 
             // 5. Re-validate user_project_access status = ACTIVE at redemption time
-            $access = UserProjectAccess::with(['roles', 'permissions'])
+            $access = UserProjectAccess::with(['roles' => fn ($q) => $q->where('is_active', true)])
                 ->where('user_id', $authCode->user_id)
                 ->where('project_id', $authCode->project_id)
                 ->first();
@@ -264,6 +268,12 @@ class SsoAuthorizationService
             if (! $access || $access->status !== 'ACTIVE') {
                 $status = $access ? $access->status : 'REVOKED';
                 $burnAndReject = new HttpException(403, "Redemption rejected: User access to [{$project->code}] is no longer ACTIVE ({$status}).");
+
+                return [null, null];
+            }
+
+            if ($access->roles->isEmpty()) {
+                $burnAndReject = new HttpException(403, "Redemption rejected: No current role is assigned for project [{$project->code}].");
 
                 return [null, null];
             }
@@ -282,8 +292,7 @@ class SsoAuthorizationService
         $projectedProfile = $this->dataProjectionService->project(
             user: $user,
             project: $project,
-            roleIds: $access->roles->pluck('id')->toArray(),
-            permissionIds: $access->permissions->pluck('id')->toArray()
+            roleIds: $access->roles->pluck('id')->toArray()
         );
 
         $this->auditLogger->log(
@@ -322,13 +331,40 @@ class SsoAuthorizationService
         string $clientId,
         string $clientSecret,
         string $externalRef,
-        ?string $sessionId = null
+        ?string $sessionId = null,
+        string $clientIp = '127.0.0.1'
     ): array {
+        $ipLockoutKey = "sso_logout_lockout:ip:{$clientId}:{$clientIp}";
+        $clientLockoutKey = "sso_logout_lockout:client:{$clientId}";
+
+        if (RateLimiter::tooManyAttempts($ipLockoutKey, 5)) {
+            $seconds = RateLimiter::availableIn($ipLockoutKey);
+            throw new HttpException(429, "Too many failed authentication attempts from this IP. Locked out for {$seconds} seconds.");
+        }
+
+        if (RateLimiter::tooManyAttempts($clientLockoutKey, 10)) {
+            $seconds = RateLimiter::availableIn($clientLockoutKey);
+            throw new HttpException(429, "Too many failed authentication attempts for client ID [{$clientId}]. Locked out for {$seconds} seconds.");
+        }
+
         $integration = ProjectIntegration::with('project')
             ->where('client_id', $clientId)
             ->first();
 
-        if (! $integration || ! hash_equals((string) $integration->getDecryptedClientSecret(), $clientSecret)) {
+        $activeSecret = $integration?->getDecryptedClientSecret();
+        $isPrimaryMatch = $activeSecret !== null && hash_equals((string) $activeSecret, $clientSecret);
+        $isPreviousMatch = false;
+
+        if (! $isPrimaryMatch && $integration && $integration->hasActivePreviousSecret()) {
+            $prevSecret = $integration->getDecryptedPreviousClientSecret();
+            if ($prevSecret !== null && hash_equals((string) $prevSecret, $clientSecret)) {
+                $isPreviousMatch = true;
+            }
+        }
+
+        if (! $integration || (! $isPrimaryMatch && ! $isPreviousMatch)) {
+            RateLimiter::hit($ipLockoutKey, 900);
+            RateLimiter::hit($clientLockoutKey, 900);
             throw new HttpException(401, 'Invalid project credentials for logout telemetry.');
         }
 

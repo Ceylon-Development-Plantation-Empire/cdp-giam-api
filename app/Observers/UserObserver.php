@@ -47,17 +47,17 @@ class UserObserver
             }
         }
 
-        // 3. Keep employee_id and employee_code synchronized
-        if ($user->user_type === 'admin') {
-            if (empty($user->employee_code)) {
-                $user->employee_id = null;
-            }
-        } else {
-            if (empty($user->employee_code) && ! empty($user->employee_id)) {
-                $user->employee_code = \App\Models\Employee::where('id', $user->employee_id)->value('employee_code');
-            } elseif (empty($user->employee_id) && ! empty($user->employee_code)) {
+        // 3. employee_code is the link to the employee; employee_id mirrors it and must never drift
+        if (! empty($user->employee_code)) {
+            if (! $user->exists || $user->isDirty('employee_code') || empty($user->employee_id)) {
                 $user->employee_id = \App\Models\Employee::where('employee_code', $user->employee_code)->value('id');
             }
+        } elseif ($user->user_type !== 'admin' && ! empty($user->employee_id) && ! $user->isDirty('employee_code')) {
+            // Linked by id only (bulk import): fill in the code from the employee row
+            $user->employee_code = \App\Models\Employee::where('id', $user->employee_id)->value('employee_code');
+        } else {
+            // Code cleared (or an admin without one): no employee link
+            $user->employee_id = null;
         }
     }
 }

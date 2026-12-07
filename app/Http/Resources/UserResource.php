@@ -2,6 +2,7 @@
 
 namespace App\Http\Resources;
 
+use App\Services\Rbac\PermissionGrantAuthorityService;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -37,7 +38,11 @@ class UserResource extends JsonResource
             'roles' => $this->whenLoaded('roles', fn () => $this->roles->pluck('name')),
             'permissions' => $this->whenLoaded('permissions', fn () => $this->getAllPermissions()->pluck('name')),
             'version' => $this->version,
+            // Whether the signed-in admin may change this account (same rule the server enforces).
+            'can_manage' => $this->when($request->user() !== null, fn () => app(PermissionGrantAuthorityService::class)->canChangeUser($request->user(), $this->resource)),
             'credential_delivery' => $this->when(isset($this->credential_delivery), fn () => $this->credential_delivery),
+            // Set when the account was deactivated (soft-deleted); POST /users/{id}/restore brings it back
+            'deactivated_at' => $this->deleted_at?->toIso8601String(),
             'created_at' => $this->created_at?->toIso8601String(),
             'updated_at' => $this->updated_at?->toIso8601String(),
         ];

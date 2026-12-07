@@ -58,15 +58,29 @@ class ProjectOnboardingService
     {
         $existing = $project->integration;
 
-        $defaultUserFields = ProjectIntegration::VALID_PROJECTION_FIELDS;
+        // Resolve integration status explicitly; do not silently coerce invalid statuses
+        $status = $existing?->status ?? 'offline';
+        if (array_key_exists('integration_status', $data)) {
+            $inputStatus = (string) $data['integration_status'];
+            if (! in_array($inputStatus, ['healthy', 'degraded', 'offline'], true)) {
+                throw new \InvalidArgumentException("Invalid integration status [{$inputStatus}]. Allowed values: healthy, degraded, offline.");
+            }
+            $status = $inputStatus;
+        } elseif (array_key_exists('status', $data) && in_array($data['status'], ['healthy', 'degraded', 'offline'], true)) {
+            $status = $data['status'];
+        } elseif (array_key_exists('status', $data) && ! in_array($data['status'], ['active', 'maintenance', 'disabled'], true)) {
+            throw new \InvalidArgumentException("Invalid status [{$data['status']}]. Integration status must be one of: healthy, degraded, offline.");
+        }
 
         $updateData = [
-            'api_base_url' => (string) ($data['api_base_url'] ?? ($project->base_url ? $project->base_url . '/api/giam/integration' : '')),
+            // Keep the saved URL when the request leaves it out; only build a default for a new integration.
+            'api_base_url' => (string) ($data['api_base_url']
+                ?? ($existing?->api_base_url ?: ($project->base_url ? $project->base_url . '/api/giam/integration' : ''))),
             'auth_method' => (string) ($data['auth_method'] ?? ($existing?->auth_method ?? 'bearer_token')),
             'sync_enabled' => (bool) ($data['sync_enabled'] ?? ($existing?->sync_enabled ?? false)),
+            'allow_giam_passwords' => (bool) ($data['allow_giam_passwords'] ?? ($existing?->allow_giam_passwords ?? true)),
             'sso_enabled' => (bool) ($data['sso_enabled'] ?? ($existing?->sso_enabled ?? false)),
-            'status' => (string) ($data['status'] ?? ($existing?->status ?? 'offline')),
-            'allowed_user_fields' => $data['allowed_user_fields'] ?? ($existing?->allowed_user_fields ?? $defaultUserFields),
+            'status' => $status,
             'redirect_uris' => $data['redirect_uris'] ?? ($existing?->redirect_uris ?? []),
         ];
 
@@ -102,28 +116,36 @@ class ProjectOnboardingService
      */
     public function provisionCredentials(Project $project, ?string $clientId = null, ?string $clientSecret = null): array
     {
-        $integration = $project->integration ?? ProjectIntegration::create([
-            'project_id' => $project->id,
-            'api_base_url' => $project->base_url ? $project->base_url . '/api/giam/integration' : '',
-            'status' => 'offline',
-            'auth_method' => 'bearer_token',
-            'sync_enabled' => false,
-            'sso_enabled' => false,
-            'allowed_user_fields' => ProjectIntegration::VALID_PROJECTION_FIELDS,
-            'redirect_uris' => [],
-        ]);
+        return DB::transaction(function () use ($project, $clientId, $clientSecret) {
+            $integration = ProjectIntegration::where('project_id', $project->id)
+                ->lockForUpdate()
+                ->first();
 
-        $finalClientId = ! empty($clientId) ? trim($clientId) : 'giam_' . str_replace('-', '_', $project->code) . '_' . bin2hex(random_bytes(4));
-        $finalClientSecret = ! empty($clientSecret) ? trim($clientSecret) : bin2hex(random_bytes(32));
+            if (! $integration) {
+                $integration = ProjectIntegration::create([
+                    'project_id' => $project->id,
+                    'api_base_url' => $project->base_url ? $project->base_url . '/api/giam/integration' : '',
+                    'status' => 'offline',
+                    'auth_method' => 'bearer_token',
+                    'sync_enabled' => false,
+                    'sso_enabled' => false,
+                    'redirect_uris' => [],
+                ]);
+            }
 
-        $integration->client_id = $finalClientId;
-        $integration->setClientSecretAttribute($finalClientSecret);
-        $integration->save();
+            $finalClientId = ! empty($clientId) ? trim($clientId) : 'giam_' . str_replace('-', '_', $project->code) . '_' . bin2hex(random_bytes(4));
+            $finalClientSecret = ! empty($clientSecret) ? trim($clientSecret) : bin2hex(random_bytes(32));
 
-        return [
-            'client_id' => $finalClientId,
-            'client_secret' => $finalClientSecret,
-        ];
+            $integration->client_id = $finalClientId;
+            $integration->setClientSecretAttribute($finalClientSecret);
+            $integration->save();
+            $project->setRelation('integration', $integration);
+
+            return [
+                'client_id' => $finalClientId,
+                'client_secret' => $finalClientSecret,
+            ];
+        });
     }
 
     /**
@@ -135,30 +157,35 @@ class ProjectOnboardingService
      */
     public function rotateCredentials(Project $project, int $gracePeriodHours = 24): array
     {
-        $integration = $project->integration;
+        return DB::transaction(function () use ($project, $gracePeriodHours) {
+            $integration = ProjectIntegration::where('project_id', $project->id)
+                ->lockForUpdate()
+                ->first();
 
-        if (! $integration || empty($integration->client_id)) {
-            throw new RuntimeException("Cannot rotate credentials for project [{$project->code}]: No credentials provisioned.");
-        }
+            if (! $integration || empty($integration->client_id)) {
+                throw new RuntimeException("Cannot rotate credentials for project [{$project->code}]: No credentials provisioned.");
+            }
 
-        $newSecret = bin2hex(random_bytes(32));
+            $newSecret = bin2hex(random_bytes(32));
 
-        // Preserve current active secret into transition slot with grace expiration
-        $currentEncrypted = $integration->encrypted_client_secret;
-        if (! empty($currentEncrypted)) {
-            $integration->previous_encrypted_client_secret = $currentEncrypted;
-            $integration->previous_secret_expires_at = now()->addHours($gracePeriodHours);
-        }
+            // Preserve current active secret into transition slot with grace expiration
+            $currentEncrypted = $integration->encrypted_client_secret;
+            if (! empty($currentEncrypted)) {
+                $integration->previous_encrypted_client_secret = $currentEncrypted;
+                $integration->previous_secret_expires_at = now()->addHours($gracePeriodHours);
+            }
 
-        $integration->setClientSecretAttribute($newSecret);
-        $integration->save();
+            $integration->setClientSecretAttribute($newSecret);
+            $integration->save();
+            $project->setRelation('integration', $integration);
 
-        return [
-            'client_id' => (string) $integration->client_id,
-            'client_secret' => $newSecret,
-            'grace_period_hours' => $gracePeriodHours,
-            'previous_secret_expires_at' => $integration->previous_secret_expires_at?->toIso8601String(),
-        ];
+            return [
+                'client_id' => (string) $integration->client_id,
+                'client_secret' => $newSecret,
+                'grace_period_hours' => $gracePeriodHours,
+                'previous_secret_expires_at' => $integration->previous_secret_expires_at?->toIso8601String(),
+            ];
+        });
     }
 
     /**
@@ -166,16 +193,21 @@ class ProjectOnboardingService
      */
     public function revokePreviousSecret(Project $project): bool
     {
-        $integration = $project->integration;
+        return DB::transaction(function () use ($project) {
+            $integration = ProjectIntegration::where('project_id', $project->id)
+                ->lockForUpdate()
+                ->first();
 
-        if ($integration) {
-            $integration->update([
-                'previous_encrypted_client_secret' => null,
-                'previous_secret_expires_at' => null,
-            ]);
-        }
+            if ($integration) {
+                $integration->update([
+                    'previous_encrypted_client_secret' => null,
+                    'previous_secret_expires_at' => null,
+                ]);
+                $project->setRelation('integration', $integration);
+            }
 
-        return true;
+            return true;
+        });
     }
 
     /**
@@ -183,21 +215,26 @@ class ProjectOnboardingService
      */
     public function revokeCredentials(Project $project): bool
     {
-        $integration = $project->integration;
+        return DB::transaction(function () use ($project) {
+            $integration = ProjectIntegration::where('project_id', $project->id)
+                ->lockForUpdate()
+                ->first();
 
-        if ($integration) {
-            $integration->update([
-                'client_id' => null,
-                'encrypted_client_secret' => null,
-                'previous_encrypted_client_secret' => null,
-                'previous_secret_expires_at' => null,
-                'sync_enabled' => false,
-                'sso_enabled' => false,
-                'status' => 'offline',
-            ]);
-        }
+            if ($integration) {
+                $integration->update([
+                    'client_id' => null,
+                    'encrypted_client_secret' => null,
+                    'previous_encrypted_client_secret' => null,
+                    'previous_secret_expires_at' => null,
+                    'sync_enabled' => false,
+                    'sso_enabled' => false,
+                    'status' => 'offline',
+                ]);
+                $project->setRelation('integration', $integration);
+            }
 
-        return true;
+            return true;
+        });
     }
 
     /**
@@ -389,10 +426,6 @@ class ProjectOnboardingService
 
         if ($redirectUris !== null) {
             $integrationData['redirect_uris'] = $redirectUris;
-        }
-
-        if (array_key_exists('allowed_user_fields', $integ)) {
-            $integrationData['allowed_user_fields'] = $integ['allowed_user_fields'];
         }
 
         if (array_key_exists('allowed_resources', $integ)) {

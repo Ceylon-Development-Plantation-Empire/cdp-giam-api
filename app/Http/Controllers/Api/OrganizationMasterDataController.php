@@ -12,447 +12,463 @@ use App\Models\OrgGroup;
 use App\Models\OrgProvince;
 use App\Models\OrgRegion;
 use App\Models\OrgZone;
+use App\Services\Audit\AuditLoggerService;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class OrganizationMasterDataController extends Controller
 {
-    // -------------------------------------------------------------
+    public function __construct(
+        protected AuditLoggerService $auditLogger
+    ) {}
+
+    /**
+     * Config map for the 8 organizational master-data entities.
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    protected function entityConfigs(): array
+    {
+        return [
+            'countries' => [
+                'model' => OrgCountry::class,
+                'table' => 'org_countries',
+                'with' => [],
+                'filters' => [],
+                'search' => ['name', 'code'],
+                'storeRules' => [
+                    'name' => 'required|string|max:100',
+                    'code' => 'required|string|max:50|unique:org_countries,code',
+                    'description' => 'nullable|string|max:1000',
+                    'is_active' => 'boolean',
+                ],
+                'updateRules' => [
+                    'name' => 'sometimes|required|string|max:100',
+                    'code' => 'sometimes|required|string|max:50|unique:org_countries,code,{id}',
+                    'description' => 'nullable|string|max:1000',
+                    'is_active' => 'boolean',
+                ],
+                'deleteChecks' => [
+                    [OrgProvince::class, 'country_id', 'country_code', 'Cannot delete country because provinces are linked to it.'],
+                ],
+                'deleteMessage' => 'Country deleted successfully.',
+            ],
+            'provinces' => [
+                'model' => OrgProvince::class,
+                'table' => 'org_provinces',
+                'with' => ['country'],
+                'filters' => [],
+                'search' => ['name', 'code'],
+                'storeRules' => [
+                    'country_id' => 'required_without:country_code|nullable|integer|exists:org_countries,id',
+                    'country_code' => 'required_without:country_id|nullable|string|max:50|exists:org_countries,code',
+                    'name' => 'required|string|max:100',
+                    'code' => 'required|string|max:50|unique:org_provinces,code',
+                    'is_active' => 'boolean',
+                ],
+                'updateRules' => [
+                    'country_id' => 'nullable|integer|exists:org_countries,id',
+                    'country_code' => 'nullable|string|max:50|exists:org_countries,code',
+                    'name' => 'sometimes|required|string|max:100',
+                    'code' => 'sometimes|required|string|max:50|unique:org_provinces,code,{id}',
+                    'is_active' => 'boolean',
+                ],
+                'parentSync' => ['id' => 'country_id', 'code' => 'country_code', 'model' => OrgCountry::class],
+                'deleteChecks' => [
+                    [OrgZone::class, 'province_id', 'province_code', 'Cannot delete province because zones/districts are linked to it.'],
+                ],
+                'deleteMessage' => 'Province deleted successfully.',
+            ],
+            'zonals' => [
+                'model' => OrgZone::class,
+                'table' => 'org_zones',
+                'with' => ['province'],
+                'filters' => ['province_code'],
+                'search' => ['name', 'code'],
+                'storeRules' => [
+                    'province_code' => 'required_without:province_id|string|exists:org_provinces,code',
+                    'province_id' => 'required_without:province_code|nullable|integer|exists:org_provinces,id',
+                    'name' => 'required|string|max:100',
+                    'code' => 'required|string|max:50|unique:org_zones,code',
+                    'is_active' => 'boolean',
+                ],
+                'updateRules' => [
+                    'province_code' => 'sometimes|required|string|exists:org_provinces,code',
+                    'province_id' => 'nullable|integer|exists:org_provinces,id',
+                    'name' => 'sometimes|required|string|max:100',
+                    'code' => 'sometimes|required|string|max:50|unique:org_zones,code,{id}',
+                    'is_active' => 'boolean',
+                ],
+                'parentSync' => ['id' => 'province_id', 'code' => 'province_code', 'model' => OrgProvince::class],
+                'deleteChecks' => [
+                    [OrgRegion::class, 'zonal_id', 'zonal_code', 'Cannot delete zone because regions are linked to it.'],
+                ],
+                'deleteMessage' => 'Zone deleted successfully.',
+            ],
+            'regions' => [
+                'model' => OrgRegion::class,
+                'table' => 'org_regions',
+                'with' => ['zone'],
+                'filters' => ['zonal_code'],
+                'search' => ['name', 'code'],
+                'storeRules' => [
+                    'zonal_code' => 'required_without:zonal_id|string|exists:org_zones,code',
+                    'zonal_id' => 'required_without:zonal_code|nullable|integer|exists:org_zones,id',
+                    'name' => 'required|string|max:100',
+                    'code' => 'required|string|max:50|unique:org_regions,code',
+                    'is_active' => 'boolean',
+                ],
+                'updateRules' => [
+                    'zonal_code' => 'sometimes|required|string|exists:org_zones,code',
+                    'zonal_id' => 'nullable|integer|exists:org_zones,id',
+                    'name' => 'sometimes|required|string|max:100',
+                    'code' => 'sometimes|required|string|max:50|unique:org_regions,code,{id}',
+                    'is_active' => 'boolean',
+                ],
+                'parentSync' => ['id' => 'zonal_id', 'code' => 'zonal_code', 'model' => OrgZone::class],
+                'deleteChecks' => [
+                    [OrgBranch::class, 'region_id', 'region_code', 'Cannot delete region because branches are linked to it.'],
+                ],
+                'deleteMessage' => 'Region deleted successfully.',
+            ],
+            'groups' => [
+                'model' => OrgGroup::class,
+                'table' => 'org_groups',
+                'with' => [],
+                'filters' => [],
+                'search' => ['name', 'code'],
+                'storeRules' => [
+                    'name' => 'required|string|max:150',
+                    'code' => 'required|string|max:50|unique:org_groups,code',
+                    'description' => 'nullable|string',
+                    'is_active' => 'boolean',
+                ],
+                'updateRules' => [
+                    'name' => 'sometimes|required|string|max:150',
+                    'code' => 'sometimes|required|string|max:50|unique:org_groups,code,{id}',
+                    'description' => 'nullable|string',
+                    'is_active' => 'boolean',
+                ],
+                'deleteChecks' => [
+                    [OrgBranch::class, 'group_id', null, 'Cannot delete group because branches are assigned to it.'],
+                ],
+                'deleteMessage' => 'Group deleted successfully.',
+            ],
+            'branches' => [
+                'model' => OrgBranch::class,
+                'table' => 'org_branches',
+                'with' => ['region', 'group'],
+                'filters' => ['region_code'],
+                'search' => ['name', 'code', 'city'],
+                'storeRules' => [
+                    'name' => 'required|string|max:100',
+                    'code' => 'required|string|max:50|unique:org_branches,code',
+                    'region_code' => 'required_without:region_id|string|exists:org_regions,code',
+                    'region_id' => 'required_without:region_code|nullable|integer|exists:org_regions,id',
+                    'zone_id' => 'nullable|integer|exists:org_zones,id',
+                    'province_id' => 'nullable|integer|exists:org_provinces,id',
+                    'group_id' => 'nullable|integer|exists:org_groups,id',
+                    'city' => 'nullable|string|max:100',
+                    'address_line1' => 'nullable|string|max:255',
+                    'postal_code' => 'nullable|string|max:20',
+                    'phone_primary' => 'nullable|string|max:50',
+                    'email' => 'nullable|email|max:150',
+                    'is_active' => 'boolean',
+                    'is_head_office' => 'boolean',
+                ],
+                'updateRules' => [
+                    'name' => 'sometimes|required|string|max:100',
+                    'code' => 'sometimes|required|string|max:50|unique:org_branches,code,{id}',
+                    'region_code' => 'sometimes|required|string|exists:org_regions,code',
+                    'region_id' => 'nullable|integer|exists:org_regions,id',
+                    'zone_id' => 'nullable|integer|exists:org_zones,id',
+                    'province_id' => 'nullable|integer|exists:org_provinces,id',
+                    'group_id' => 'nullable|integer|exists:org_groups,id',
+                    'city' => 'nullable|string|max:100',
+                    'address_line1' => 'nullable|string|max:255',
+                    'postal_code' => 'nullable|string|max:20',
+                    'phone_primary' => 'nullable|string|max:50',
+                    'email' => 'nullable|email|max:150',
+                    'is_active' => 'boolean',
+                    'is_head_office' => 'boolean',
+                ],
+                'branchParentSync' => true,
+                'deleteChecks' => [
+                    [Employee::class, 'branch_id', 'branch_code', 'Cannot delete branch because employees are assigned to it.'],
+                ],
+                'deleteMessage' => 'Branch deleted successfully.',
+            ],
+            'departments' => [
+                'model' => OrgDepartment::class,
+                'table' => 'org_departments',
+                'with' => ['head'],
+                'filters' => [],
+                'search' => ['name', 'code'],
+                'storeRules' => [
+                    'name' => 'required|string|max:100',
+                    'code' => 'required|string|max:50|unique:org_departments,code',
+                    'description' => 'nullable|string',
+                    'head_id' => 'nullable|integer|exists:employees,id',
+                    'head_code' => 'nullable|string|max:50|exists:employees,employee_code',
+                    'is_active' => 'boolean',
+                ],
+                'updateRules' => [
+                    'name' => 'sometimes|required|string|max:100',
+                    'code' => 'sometimes|required|string|max:50|unique:org_departments,code,{id}',
+                    'description' => 'nullable|string',
+                    'head_id' => 'nullable|integer|exists:employees,id',
+                    'head_code' => 'nullable|string|max:50|exists:employees,employee_code',
+                    'is_active' => 'boolean',
+                ],
+                'deleteChecks' => [
+                    [OrgDesignation::class, 'department_id', 'department_code', 'Cannot delete department because designations are linked to it.'],
+                    [Employee::class, 'department_id', 'department_code', 'Cannot delete department because employees are assigned to it.'],
+                ],
+                'deleteMessage' => 'Department deleted successfully.',
+            ],
+            'designations' => [
+                'model' => OrgDesignation::class,
+                'table' => 'org_designations',
+                'with' => ['department'],
+                'filters' => ['department_code'],
+                'search' => ['name', 'code'],
+                'storeRules' => [
+                    'name' => 'required|string|max:100',
+                    'code' => 'required|string|max:50|unique:org_designations,code',
+                    'department_code' => 'required_without:department_id|string|exists:org_departments,code',
+                    'department_id' => 'required_without:department_code|nullable|integer|exists:org_departments,id',
+                    'level' => 'nullable|string|max:50',
+                    'order_weight' => 'integer',
+                    'is_top_level' => 'boolean',
+                    'description' => 'nullable|string',
+                    'is_active' => 'boolean',
+                ],
+                'updateRules' => [
+                    'name' => 'sometimes|required|string|max:100',
+                    'code' => 'sometimes|required|string|max:50|unique:org_designations,code,{id}',
+                    'department_code' => 'sometimes|required|string|exists:org_departments,code',
+                    'department_id' => 'nullable|integer|exists:org_departments,id',
+                    'level' => 'nullable|string|max:50',
+                    'order_weight' => 'integer',
+                    'is_top_level' => 'boolean',
+                    'description' => 'nullable|string',
+                    'is_active' => 'boolean',
+                ],
+                'parentSync' => ['id' => 'department_id', 'code' => 'department_code', 'model' => OrgDepartment::class],
+                'deleteChecks' => [
+                    [Employee::class, 'designation_id', 'designation_code', 'Cannot delete designation because employees are assigned to it.'],
+                ],
+                'deleteMessage' => 'Designation deleted successfully.',
+            ],
+        ];
+    }
+
+    /**
+     * Execute a master-data write and its audit entry inside a single DB transaction.
+     * Master data stays in GIAM; it is not pushed to projects.
+     *
+     * @param callable(): array{model: Model, before: ?array<string, mixed>} $writer
+     */
+    protected function saveRecord(Request $request, string $entityType, string $operation, callable $writer): array
+    {
+        return DB::transaction(function () use ($request, $entityType, $operation, $writer) {
+            ['model' => $model, 'before' => $before] = $writer();
+
+            $this->auditLogger->log(
+                action: strtoupper($entityType . '_' . ($operation === 'create' ? 'CREATED' : 'UPDATED')),
+                entityType: get_class($model),
+                entityId: (string) $model->id,
+                beforeData: $before,
+                afterData: $model->toArray(),
+                status: 'SUCCESS',
+                actorUserId: $request->user()?->id
+            );
+
+            return $model->toArray();
+        });
+    }
+
+    protected function deleteRecord(Request $request, string $entityType, Model $model, string $message): JsonResponse
+    {
+        DB::transaction(function () use ($request, $entityType, $model) {
+            $before = $model->toArray();
+            $model->delete();
+            $this->auditLogger->log(
+                action: strtoupper($entityType . '_DELETED'),
+                entityType: get_class($model),
+                entityId: (string) $before['id'],
+                beforeData: $before,
+                afterData: null,
+                status: 'SUCCESS',
+                actorUserId: $request->user()?->id
+            );
+        });
+
+        return response()->json(['message' => $message]);
+    }
+
+    protected function syncParentIdentifiers(array $validated, array $cfg): array
+    {
+        if (! empty($cfg['parentSync'])) {
+            $idCol = $cfg['parentSync']['id'];
+            $codeCol = $cfg['parentSync']['code'];
+            $parentModel = $cfg['parentSync']['model'];
+
+            if (! empty($validated[$idCol]) && empty($validated[$codeCol])) {
+                $validated[$codeCol] = $parentModel::find($validated[$idCol])?->code;
+            } elseif (! empty($validated[$codeCol]) && empty($validated[$idCol])) {
+                $validated[$idCol] = $parentModel::where('code', $validated[$codeCol])->value('id');
+            }
+        }
+
+        if (! empty($cfg['branchParentSync']) && (! empty($validated['region_id']) || ! empty($validated['region_code']))) {
+            $reg = ! empty($validated['region_id'])
+                ? OrgRegion::with('zone.province')->find($validated['region_id'])
+                : OrgRegion::with('zone.province')->where('code', $validated['region_code'])->first();
+            if ($reg) {
+                $validated['region_id'] = $reg->id;
+                $validated['region_code'] = $reg->code;
+                $validated['zone_id'] = $validated['zone_id'] ?? $reg->zonal_id ?? $reg->zone?->id;
+                $validated['province_id'] = $validated['province_id'] ?? $reg->zone?->province_id ?? $reg->zone?->province?->id;
+            }
+        }
+
+        return $validated;
+    }
+
+    protected function listEntity(Request $request, string $entityType): JsonResponse
+    {
+        $cfg = $this->entityConfigs()[$entityType];
+        /** @var class-string<Model> $modelClass */
+        $modelClass = $cfg['model'];
+        $query = empty($cfg['with']) ? $modelClass::query() : $modelClass::with($cfg['with']);
+
+        foreach ($cfg['filters'] as $filter) {
+            if ($request->has($filter)) {
+                $query->where($filter, $request->input($filter));
+            }
+        }
+
+        if ($request->has('search')) {
+            $s = $request->input('search');
+            $searchCols = $cfg['search'];
+            $query->where(function ($q) use ($searchCols, $s) {
+                foreach ($searchCols as $idx => $col) {
+                    $idx === 0 ? $q->where($col, 'like', "%{$s}%") : $q->orWhere($col, 'like', "%{$s}%");
+                }
+            });
+        }
+
+        return response()->json($query->orderBy('name')->paginate($this->perPage($request, 25)));
+    }
+
+    protected function storeEntity(Request $request, string $entityType): JsonResponse
+    {
+        $cfg = $this->entityConfigs()[$entityType];
+        /** @var class-string<Model> $modelClass */
+        $modelClass = $cfg['model'];
+        $validated = $this->syncParentIdentifiers($request->validate($cfg['storeRules']), $cfg);
+
+        $payload = $this->saveRecord($request, $entityType, 'create', fn () => [
+            'model' => $modelClass::create($validated),
+            'before' => null,
+        ]);
+
+        return response()->json($payload, 201);
+    }
+
+    protected function updateEntity(Request $request, string $entityType, mixed $id): JsonResponse
+    {
+        $cfg = $this->entityConfigs()[$entityType];
+        /** @var class-string<Model> $modelClass */
+        $modelClass = $cfg['model'];
+        $record = $modelClass::findOrFail($id);
+
+        $rules = array_map(
+            fn ($rule) => is_string($rule) ? str_replace('{id}', (string) $id, $rule) : $rule,
+            $cfg['updateRules']
+        );
+        $validated = $this->syncParentIdentifiers($request->validate($rules), $cfg);
+
+        $payload = $this->saveRecord($request, $entityType, 'update', function () use ($record, $validated) {
+            $before = $record->toArray();
+            $record->update($validated);
+            return ['model' => $record->fresh(), 'before' => $before];
+        });
+
+        return response()->json($payload);
+    }
+
+    protected function deleteEntity(Request $request, string $entityType, mixed $id): JsonResponse
+    {
+        $cfg = $this->entityConfigs()[$entityType];
+        /** @var class-string<Model> $modelClass */
+        $modelClass = $cfg['model'];
+        $record = $modelClass::findOrFail($id);
+
+        foreach ($cfg['deleteChecks'] as [$depModel, $idCol, $codeCol, $errorMessage]) {
+            $exists = $depModel::where($idCol, $id)
+                ->when($codeCol !== null, fn ($q) => $q->orWhere($codeCol, $record->code))
+                ->exists();
+            if ($exists) {
+                return response()->json(['message' => $errorMessage], 422);
+            }
+        }
+
+        return $this->deleteRecord($request, $entityType, $record, $cfg['deleteMessage']);
+    }
+
     // Countries
-    // -------------------------------------------------------------
-    public function countries(Request $request): JsonResponse
-    {
-        $query = OrgCountry::query();
-        if ($request->has('search')) {
-            $s = $request->input('search');
-            $query->where('name', 'like', "%{$s}%")->orWhere('code', 'like', "%{$s}%");
-        }
-        return response()->json($query->orderBy('name')->paginate($request->input('per_page', 25)));
-    }
+    public function countries(Request $request): JsonResponse { return $this->listEntity($request, 'countries'); }
+    public function storeCountry(Request $request): JsonResponse { return $this->storeEntity($request, 'countries'); }
+    public function updateCountry(Request $request, $id): JsonResponse { return $this->updateEntity($request, 'countries', $id); }
+    public function deleteCountry(Request $request, $id): JsonResponse { return $this->deleteEntity($request, 'countries', $id); }
 
-    public function storeCountry(Request $request): JsonResponse
-    {
-        $validated = $request->validate([
-            'name' => 'required|string|max:100',
-            'code' => 'required|string|max:50|unique:org_countries,code',
-            'is_active' => 'boolean',
-        ]);
-        $country = OrgCountry::create($validated);
-        return response()->json($country, 201);
-    }
-
-    public function updateCountry(Request $request, $id): JsonResponse
-    {
-        $country = OrgCountry::findOrFail($id);
-        $validated = $request->validate([
-            'name' => 'sometimes|required|string|max:100',
-            'code' => 'sometimes|required|string|max:50|unique:org_countries,code,' . $id,
-            'is_active' => 'boolean',
-        ]);
-        $country->update($validated);
-        return response()->json($country);
-    }
-
-    public function deleteCountry($id): JsonResponse
-    {
-        $country = OrgCountry::findOrFail($id);
-        if (OrgProvince::where('country_id', $id)->orWhere('country_code', $country->code)->exists()) {
-            return response()->json(['message' => 'Cannot delete country because provinces are linked to it.'], 422);
-        }
-        $country->delete();
-        return response()->json(['message' => 'Country deleted successfully.']);
-    }
-
-    // -------------------------------------------------------------
     // Provinces
-    // -------------------------------------------------------------
-    public function provinces(Request $request): JsonResponse
-    {
-        $query = OrgProvince::with('country');
-        if ($request->has('search')) {
-            $s = $request->input('search');
-            $query->where('name', 'like', "%{$s}%")->orWhere('code', 'like', "%{$s}%");
-        }
-        return response()->json($query->orderBy('name')->paginate($request->input('per_page', 25)));
-    }
+    public function provinces(Request $request): JsonResponse { return $this->listEntity($request, 'provinces'); }
+    public function storeProvince(Request $request): JsonResponse { return $this->storeEntity($request, 'provinces'); }
+    public function updateProvince(Request $request, $id): JsonResponse { return $this->updateEntity($request, 'provinces', $id); }
+    public function deleteProvince(Request $request, $id): JsonResponse { return $this->deleteEntity($request, 'provinces', $id); }
 
-    public function storeProvince(Request $request): JsonResponse
-    {
-        $validated = $request->validate([
-            'country_id' => 'nullable|integer|exists:org_countries,id',
-            'country_code' => 'nullable|string|max:50',
-            'name' => 'required|string|max:100',
-            'code' => 'required|string|max:50|unique:org_provinces,code',
-            'is_active' => 'boolean',
-        ]);
-        $province = OrgProvince::create($validated);
-        return response()->json($province, 201);
-    }
-
-    public function updateProvince(Request $request, $id): JsonResponse
-    {
-        $province = OrgProvince::findOrFail($id);
-        $validated = $request->validate([
-            'country_id' => 'nullable|integer|exists:org_countries,id',
-            'country_code' => 'nullable|string|max:50',
-            'name' => 'sometimes|required|string|max:100',
-            'code' => 'sometimes|required|string|max:50|unique:org_provinces,code,' . $id,
-            'is_active' => 'boolean',
-        ]);
-        $province->update($validated);
-        return response()->json($province);
-    }
-
-    public function deleteProvince($id): JsonResponse
-    {
-        $province = OrgProvince::findOrFail($id);
-        if (OrgZone::where('province_id', $id)->orWhere('province_code', $province->code)->exists()) {
-            return response()->json(['message' => 'Cannot delete province because zones/districts are linked to it.'], 422);
-        }
-        $province->delete();
-        return response()->json(['message' => 'Province deleted successfully.']);
-    }
-
-    // -------------------------------------------------------------
     // Zones
-    // -------------------------------------------------------------
-    public function zones(Request $request): JsonResponse
-    {
-        $query = OrgZone::with('province');
-        if ($request->has('province_code')) {
-            $query->where('province_code', $request->input('province_code'));
-        }
-        if ($request->has('search')) {
-            $s = $request->input('search');
-            $query->where('name', 'like', "%{$s}%")->orWhere('code', 'like', "%{$s}%");
-        }
-        return response()->json($query->orderBy('name')->paginate($request->input('per_page', 25)));
-    }
+    public function zones(Request $request): JsonResponse { return $this->listEntity($request, 'zonals'); }
+    public function storeZone(Request $request): JsonResponse { return $this->storeEntity($request, 'zonals'); }
+    public function updateZone(Request $request, $id): JsonResponse { return $this->updateEntity($request, 'zonals', $id); }
+    public function deleteZone(Request $request, $id): JsonResponse { return $this->deleteEntity($request, 'zonals', $id); }
 
-    public function storeZone(Request $request): JsonResponse
-    {
-        $validated = $request->validate([
-            'province_code' => 'required|string|exists:org_provinces,code',
-            'province_id' => 'nullable|integer',
-            'name' => 'required|string|max:100',
-            'code' => 'required|string|max:50|unique:org_zones,code',
-            'is_active' => 'boolean',
-        ]);
-        $zone = OrgZone::create($validated);
-        return response()->json($zone, 201);
-    }
-
-    public function updateZone(Request $request, $id): JsonResponse
-    {
-        $zone = OrgZone::findOrFail($id);
-        $validated = $request->validate([
-            'province_code' => 'sometimes|required|string|exists:org_provinces,code',
-            'province_id' => 'nullable|integer',
-            'name' => 'sometimes|required|string|max:100',
-            'code' => 'sometimes|required|string|max:50|unique:org_zones,code,' . $id,
-            'is_active' => 'boolean',
-        ]);
-        $zone->update($validated);
-        return response()->json($zone);
-    }
-
-    public function deleteZone($id): JsonResponse
-    {
-        $zone = OrgZone::findOrFail($id);
-        if (OrgRegion::where('zonal_id', $id)->orWhere('zonal_code', $zone->code)->exists()) {
-            return response()->json(['message' => 'Cannot delete zone because regions are linked to it.'], 422);
-        }
-        $zone->delete();
-        return response()->json(['message' => 'Zone deleted successfully.']);
-    }
-
-    // -------------------------------------------------------------
     // Regions
-    // -------------------------------------------------------------
-    public function regions(Request $request): JsonResponse
-    {
-        $query = OrgRegion::with('zone');
-        if ($request->has('zonal_code')) {
-            $query->where('zonal_code', $request->input('zonal_code'));
-        }
-        if ($request->has('search')) {
-            $s = $request->input('search');
-            $query->where('name', 'like', "%{$s}%")->orWhere('code', 'like', "%{$s}%");
-        }
-        return response()->json($query->orderBy('name')->paginate($request->input('per_page', 25)));
-    }
+    public function regions(Request $request): JsonResponse { return $this->listEntity($request, 'regions'); }
+    public function storeRegion(Request $request): JsonResponse { return $this->storeEntity($request, 'regions'); }
+    public function updateRegion(Request $request, $id): JsonResponse { return $this->updateEntity($request, 'regions', $id); }
+    public function deleteRegion(Request $request, $id): JsonResponse { return $this->deleteEntity($request, 'regions', $id); }
 
-    public function storeRegion(Request $request): JsonResponse
-    {
-        $validated = $request->validate([
-            'zonal_code' => 'required|string|exists:org_zones,code',
-            'zonal_id' => 'nullable|integer',
-            'name' => 'required|string|max:100',
-            'code' => 'required|string|max:50|unique:org_regions,code',
-            'is_active' => 'boolean',
-        ]);
-        $region = OrgRegion::create($validated);
-        return response()->json($region, 201);
-    }
-
-    public function updateRegion(Request $request, $id): JsonResponse
-    {
-        $region = OrgRegion::findOrFail($id);
-        $validated = $request->validate([
-            'zonal_code' => 'sometimes|required|string|exists:org_zones,code',
-            'zonal_id' => 'nullable|integer',
-            'name' => 'sometimes|required|string|max:100',
-            'code' => 'sometimes|required|string|max:50|unique:org_regions,code,' . $id,
-            'is_active' => 'boolean',
-        ]);
-        $region->update($validated);
-        return response()->json($region);
-    }
-
-    public function deleteRegion($id): JsonResponse
-    {
-        $region = OrgRegion::findOrFail($id);
-        if (OrgBranch::where('region_id', $id)->orWhere('region_code', $region->code)->exists()) {
-            return response()->json(['message' => 'Cannot delete region because branches are linked to it.'], 422);
-        }
-        $region->delete();
-        return response()->json(['message' => 'Region deleted successfully.']);
-    }
-
-    // -------------------------------------------------------------
     // Groups
-    // -------------------------------------------------------------
-    public function groups(Request $request): JsonResponse
-    {
-        $query = OrgGroup::query();
-        if ($request->has('search')) {
-            $s = $request->input('search');
-            $query->where('name', 'like', "%{$s}%")->orWhere('code', 'like', "%{$s}%");
-        }
-        return response()->json($query->orderBy('name')->paginate($request->input('per_page', 25)));
-    }
+    public function groups(Request $request): JsonResponse { return $this->listEntity($request, 'groups'); }
+    public function storeGroup(Request $request): JsonResponse { return $this->storeEntity($request, 'groups'); }
+    public function updateGroup(Request $request, $id): JsonResponse { return $this->updateEntity($request, 'groups', $id); }
+    public function deleteGroup(Request $request, $id): JsonResponse { return $this->deleteEntity($request, 'groups', $id); }
 
-    public function storeGroup(Request $request): JsonResponse
-    {
-        $validated = $request->validate([
-            'name' => 'required|string|max:150',
-            'code' => 'required|string|max:50|unique:org_groups,code',
-            'description' => 'nullable|string',
-            'is_active' => 'boolean',
-        ]);
-        $group = OrgGroup::create($validated);
-        return response()->json($group, 201);
-    }
-
-    public function updateGroup(Request $request, $id): JsonResponse
-    {
-        $group = OrgGroup::findOrFail($id);
-        $validated = $request->validate([
-            'name' => 'sometimes|required|string|max:150',
-            'code' => 'sometimes|required|string|max:50|unique:org_groups,code,' . $id,
-            'description' => 'nullable|string',
-            'is_active' => 'boolean',
-        ]);
-        $group->update($validated);
-        return response()->json($group);
-    }
-
-    public function deleteGroup($id): JsonResponse
-    {
-        $group = OrgGroup::findOrFail($id);
-        if (OrgBranch::where('group_id', $id)->exists()) {
-            return response()->json(['message' => 'Cannot delete group because branches are assigned to it.'], 422);
-        }
-        $group->delete();
-        return response()->json(['message' => 'Group deleted successfully.']);
-    }
-
-    // -------------------------------------------------------------
     // Branches
-    // -------------------------------------------------------------
-    public function branches(Request $request): JsonResponse
-    {
-        $query = OrgBranch::with(['region', 'group']);
-        if ($request->has('region_code')) {
-            $query->where('region_code', $request->input('region_code'));
-        }
-        if ($request->has('search')) {
-            $s = $request->input('search');
-            $query->where('name', 'like', "%{$s}%")
-                  ->orWhere('code', 'like', "%{$s}%")
-                  ->orWhere('city', 'like', "%{$s}%");
-        }
-        return response()->json($query->orderBy('name')->paginate($request->input('per_page', 25)));
-    }
+    public function branches(Request $request): JsonResponse { return $this->listEntity($request, 'branches'); }
+    public function storeBranch(Request $request): JsonResponse { return $this->storeEntity($request, 'branches'); }
+    public function updateBranch(Request $request, $id): JsonResponse { return $this->updateEntity($request, 'branches', $id); }
+    public function deleteBranch(Request $request, $id): JsonResponse { return $this->deleteEntity($request, 'branches', $id); }
 
-    public function storeBranch(Request $request): JsonResponse
-    {
-        $validated = $request->validate([
-            'name' => 'required|string|max:100',
-            'code' => 'required|string|max:50|unique:org_branches,code',
-            'region_code' => 'required|string|exists:org_regions,code',
-            'region_id' => 'nullable|integer',
-            'group_id' => 'nullable|integer|exists:org_groups,id',
-            'city' => 'nullable|string|max:100',
-            'address_line1' => 'nullable|string|max:255',
-            'postal_code' => 'nullable|string|max:20',
-            'phone_primary' => 'nullable|string|max:50',
-            'email' => 'nullable|email|max:150',
-            'is_active' => 'boolean',
-            'is_head_office' => 'boolean',
-        ]);
-        $branch = OrgBranch::create($validated);
-        return response()->json($branch, 201);
-    }
-
-    public function updateBranch(Request $request, $id): JsonResponse
-    {
-        $branch = OrgBranch::findOrFail($id);
-        $validated = $request->validate([
-            'name' => 'sometimes|required|string|max:100',
-            'code' => 'sometimes|required|string|max:50|unique:org_branches,code,' . $id,
-            'region_code' => 'sometimes|required|string|exists:org_regions,code',
-            'region_id' => 'nullable|integer',
-            'group_id' => 'nullable|integer|exists:org_groups,id',
-            'city' => 'nullable|string|max:100',
-            'address_line1' => 'nullable|string|max:255',
-            'postal_code' => 'nullable|string|max:20',
-            'phone_primary' => 'nullable|string|max:50',
-            'email' => 'nullable|email|max:150',
-            'is_active' => 'boolean',
-            'is_head_office' => 'boolean',
-        ]);
-        $branch->update($validated);
-        return response()->json($branch);
-    }
-
-    public function deleteBranch($id): JsonResponse
-    {
-        $branch = OrgBranch::findOrFail($id);
-        if (Employee::where('branch_id', $id)->orWhere('branch_code', $branch->code)->exists()) {
-            return response()->json(['message' => 'Cannot delete branch because employees are assigned to it.'], 422);
-        }
-        $branch->delete();
-        return response()->json(['message' => 'Branch deleted successfully.']);
-    }
-
-    // -------------------------------------------------------------
     // Departments
-    // -------------------------------------------------------------
-    public function departments(Request $request): JsonResponse
-    {
-        $query = OrgDepartment::with('head');
-        if ($request->has('search')) {
-            $s = $request->input('search');
-            $query->where('name', 'like', "%{$s}%")->orWhere('code', 'like', "%{$s}%");
-        }
-        return response()->json($query->orderBy('name')->paginate($request->input('per_page', 25)));
-    }
+    public function departments(Request $request): JsonResponse { return $this->listEntity($request, 'departments'); }
+    public function storeDepartment(Request $request): JsonResponse { return $this->storeEntity($request, 'departments'); }
+    public function updateDepartment(Request $request, $id): JsonResponse { return $this->updateEntity($request, 'departments', $id); }
+    public function deleteDepartment(Request $request, $id): JsonResponse { return $this->deleteEntity($request, 'departments', $id); }
 
-    public function storeDepartment(Request $request): JsonResponse
-    {
-        $validated = $request->validate([
-            'name' => 'required|string|max:100',
-            'code' => 'required|string|max:50|unique:org_departments,code',
-            'description' => 'nullable|string',
-            'head_id' => 'nullable|integer',
-            'head_code' => 'nullable|string|max:50',
-            'is_active' => 'boolean',
-        ]);
-        $dept = OrgDepartment::create($validated);
-        return response()->json($dept, 201);
-    }
-
-    public function updateDepartment(Request $request, $id): JsonResponse
-    {
-        $dept = OrgDepartment::findOrFail($id);
-        $validated = $request->validate([
-            'name' => 'sometimes|required|string|max:100',
-            'code' => 'sometimes|required|string|max:50|unique:org_departments,code,' . $id,
-            'description' => 'nullable|string',
-            'head_id' => 'nullable|integer',
-            'head_code' => 'nullable|string|max:50',
-            'is_active' => 'boolean',
-        ]);
-        $dept->update($validated);
-        return response()->json($dept);
-    }
-
-    public function deleteDepartment($id): JsonResponse
-    {
-        $dept = OrgDepartment::findOrFail($id);
-        if (OrgDesignation::where('department_id', $id)->orWhere('department_code', $dept->code)->exists()) {
-            return response()->json(['message' => 'Cannot delete department because designations are linked to it.'], 422);
-        }
-        if (Employee::where('department_id', $id)->orWhere('department_code', $dept->code)->exists()) {
-            return response()->json(['message' => 'Cannot delete department because employees are assigned to it.'], 422);
-        }
-        $dept->delete();
-        return response()->json(['message' => 'Department deleted successfully.']);
-    }
-
-    // -------------------------------------------------------------
     // Designations
-    // -------------------------------------------------------------
-    public function designations(Request $request): JsonResponse
-    {
-        $query = OrgDesignation::with('department');
-        if ($request->has('department_code')) {
-            $query->where('department_code', $request->input('department_code'));
-        }
-        if ($request->has('search')) {
-            $s = $request->input('search');
-            $query->where('name', 'like', "%{$s}%")->orWhere('code', 'like', "%{$s}%");
-        }
-        return response()->json($query->orderBy('name')->paginate($request->input('per_page', 25)));
-    }
+    public function designations(Request $request): JsonResponse { return $this->listEntity($request, 'designations'); }
+    public function storeDesignation(Request $request): JsonResponse { return $this->storeEntity($request, 'designations'); }
+    public function updateDesignation(Request $request, $id): JsonResponse { return $this->updateEntity($request, 'designations', $id); }
+    public function deleteDesignation(Request $request, $id): JsonResponse { return $this->deleteEntity($request, 'designations', $id); }
 
-    public function storeDesignation(Request $request): JsonResponse
-    {
-        $validated = $request->validate([
-            'name' => 'required|string|max:100',
-            'code' => 'required|string|max:50|unique:org_designations,code',
-            'department_code' => 'required|string|exists:org_departments,code',
-            'department_id' => 'nullable|integer',
-            'level' => 'nullable|string|max:50',
-            'order_weight' => 'integer',
-            'description' => 'nullable|string',
-            'is_active' => 'boolean',
-        ]);
-        $desig = OrgDesignation::create($validated);
-        return response()->json($desig, 201);
-    }
-
-    public function updateDesignation(Request $request, $id): JsonResponse
-    {
-        $desig = OrgDesignation::findOrFail($id);
-        $validated = $request->validate([
-            'name' => 'sometimes|required|string|max:100',
-            'code' => 'sometimes|required|string|max:50|unique:org_designations,code,' . $id,
-            'department_code' => 'sometimes|required|string|exists:org_departments,code',
-            'department_id' => 'nullable|integer',
-            'level' => 'nullable|string|max:50',
-            'order_weight' => 'integer',
-            'description' => 'nullable|string',
-            'is_active' => 'boolean',
-        ]);
-        $desig->update($validated);
-        return response()->json($desig);
-    }
-
-    public function deleteDesignation($id): JsonResponse
-    {
-        $desig = OrgDesignation::findOrFail($id);
-        if (Employee::where('designation_id', $id)->orWhere('designation_code', $desig->code)->exists()) {
-            return response()->json(['message' => 'Cannot delete designation because employees are assigned to it.'], 422);
-        }
-        $desig->delete();
-        return response()->json(['message' => 'Designation deleted successfully.']);
-    }
-
-    // -------------------------------------------------------------
     // Employee Hierarchy & Reporting Line Actions
-    // -------------------------------------------------------------
     public function hierarchy(): JsonResponse
     {
         $employees = Employee::select([
@@ -475,7 +491,11 @@ class OrganizationMasterDataController extends Controller
             'reporting_manager_code' => 'nullable|string|exists:employees,employee_code',
         ]);
 
-        $employee = Employee::where('id', $id)->orWhere('employee_code', $id)->firstOrFail();
+        $employee = ctype_digit((string) $id)
+            ? Employee::where('id', (int) $id)->firstOrFail()
+            : Employee::where('employee_code', (string) $id)->firstOrFail();
+
+        $before = $employee->toArray();
 
         $mgrId = $validated['reporting_manager_id'] ?? null;
         $mgrCode = $validated['reporting_manager_code'] ?? null;
@@ -498,6 +518,16 @@ class OrganizationMasterDataController extends Controller
         }
 
         $employee->save();
+
+        $this->auditLogger->log(
+            action: 'EMPLOYEE_REPORTING_MANAGER_UPDATED',
+            entityType: 'Employee',
+            entityId: (string) $employee->id,
+            beforeData: $before,
+            afterData: $employee->fresh()->toArray(),
+            status: 'SUCCESS',
+            actorUserId: $request->user()?->id
+        );
 
         return response()->json([
             'message' => 'Reporting line updated successfully.',

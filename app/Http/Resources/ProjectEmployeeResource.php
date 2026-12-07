@@ -30,7 +30,8 @@ class ProjectEmployeeResource extends JsonResource
         /** @var Project|null $project */
         $project = $request->attributes->get('authenticated_project');
 
-        $allowedFields = $project?->integration?->allowed_resource_fields['employees'] ?? [];
+        // Personal fields (NIC, DOB, phone, address) are always removed.
+        $allowedFields = $project?->integration?->resourceFields('employees') ?? [];
 
         // Deny-by-default: If no resource field allowlist is configured, return empty object
         if (!is_array($allowedFields) || empty($allowedFields)) {

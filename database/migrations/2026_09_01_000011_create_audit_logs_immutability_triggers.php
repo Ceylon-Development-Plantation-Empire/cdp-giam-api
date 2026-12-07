@@ -10,6 +10,10 @@ return new class extends Migration
      */
     public function up(): void
     {
+        if (DB::getDriverName() !== 'mysql') {
+            return;
+        }
+
         // 1. Prevent UPDATE on audit_logs at the database engine level
         DB::unprepared('
             CREATE TRIGGER prevent_audit_logs_update
@@ -38,6 +42,10 @@ return new class extends Migration
      */
     public function down(): void
     {
+        if (DB::getDriverName() !== 'mysql') {
+            return;
+        }
+
         DB::unprepared('DROP TRIGGER IF EXISTS prevent_audit_logs_update');
         DB::unprepared('DROP TRIGGER IF EXISTS prevent_audit_logs_delete');
     }

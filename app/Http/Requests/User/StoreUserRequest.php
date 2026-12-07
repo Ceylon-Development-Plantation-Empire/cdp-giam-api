@@ -39,7 +39,7 @@ class StoreUserRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'user_type' => ['required', Rule::in(['staff', 'admin'])],
+            'user_type' => ['required', Rule::in(\App\Support\CoreValidationRules::USER_TYPES)],
             'employee_code' => [
                 'required_if:user_type,staff',
                 'prohibited_if:user_type,admin',
@@ -50,12 +50,17 @@ class StoreUserRequest extends FormRequest
             ],
             'name' => ['required', 'string', 'max:255'],
             'username' => ['required', 'string', 'max:100', 'unique:users,username'],
-            'email' => ['required', 'email', 'max:255', 'unique:users,email'],
+            'email' => ['nullable', 'required_if:user_type,admin', 'email', 'max:255', 'unique:users,email'],
             'password' => ['nullable', 'string', 'min:8'],
+            'send_credentials' => ['sometimes', 'boolean'],
             'can_login' => ['sometimes', 'boolean'],
             'is_active' => ['sometimes', 'boolean'],
             'roles' => ['required', 'array', 'min:1'],
             'roles.*' => ['required', 'string', Rule::exists('roles', 'name')->where('guard_name', 'web')],
+            // Optional project rows: each row is one project and exactly one of that project's roles.
+            'project_access' => ['nullable', 'array'],
+            'project_access.*.project_id' => ['required', 'integer', 'distinct', 'exists:projects,id'],
+            'project_access.*.role_id' => ['required', 'integer'],
         ];
     }
     
@@ -70,6 +75,9 @@ class StoreUserRequest extends FormRequest
             'roles.required' => 'A valid GIAM internal role must be explicitly selected.',
             'roles.min' => 'A valid GIAM internal role must be explicitly selected.',
             'roles.*.exists' => 'The selected GIAM internal role is invalid or does not exist.',
+            'project_access.*.project_id.required' => 'Select a project.',
+            'project_access.*.project_id.distinct' => 'This project is already listed.',
+            'project_access.*.role_id.required' => 'A project role is required.',
         ];
     }
 
@@ -92,11 +100,23 @@ class StoreUserRequest extends FormRequest
             }
         }
 
-        if ($this->input('user_type') === 'admin' && ! $grantAuthorityService->canManageAdminUser($actor)) {
-            throw new \Symfony\Component\HttpKernel\Exception\HttpException(403, 'Only Super Admin may create admin users.');
+        if ($this->input('user_type') === 'admin' && ! $grantAuthorityService->canManageAdminUser($actor, 'USER_CREATE')) {
+            throw new \App\Exceptions\PrivilegeEscalationException(
+                'Permission denied: USER_CREATE and GIAM_ROLE_MANAGE are required to create admin users.',
+                rule: 'CREATE_ADMIN_WITHOUT_ROLE_MANAGE',
+                actorId: $actor?->id,
+            );
         }
 
         $validator->after(function ($validator) {
+            foreach ((array) $this->input('project_access', []) as $i => $row) {
+                $projectId = $row['project_id'] ?? null;
+                $roleId = $row['role_id'] ?? null;
+                if ($projectId && $roleId && ! \App\Models\ProjectRole::where('id', $roleId)->where('project_id', $projectId)->exists()) {
+                    $validator->errors()->add("project_access.{$i}.role_id", 'This role does not belong to the selected project.');
+                }
+            }
+
             $employeeCode = $this->input('employee_code');
             if ($employeeCode) {
                 $trashed = \App\Models\User::onlyTrashed()->where('employee_code', $employeeCode)->first();
@@ -128,6 +148,21 @@ class StoreUserRequest extends FormRequest
                         'email',
                         "A soft-deleted account already exists with email '{$email}'. Restore the existing account (ID {$trashedEmail->id}) to preserve identity continuity and audit history."
                     );
+                }
+            }
+
+            if ($this->input('user_type') === 'staff' && trim((string) $email) === '' && $employeeCode) {
+                $empPhone = \App\Models\Employee::where('employee_code', $employeeCode)->value('phone_primary');
+                if (trim((string) $empPhone) === '') {
+                    $validator->errors()->add('email', 'Either user email or linked employee phone_primary is required for staff users.');
+                }
+            }
+
+            if ($this->input('user_type') === 'admin' && $this->has('send_credentials')) {
+                if (! $this->boolean('send_credentials') && ! $this->filled('password')) {
+                    $validator->errors()->add('password', 'Manual password is required when temporary password email delivery is disabled.');
+                } elseif ($this->boolean('send_credentials') && $this->filled('password')) {
+                    $validator->errors()->add('password', 'Manual password cannot be provided when temporary password email delivery is selected.');
                 }
             }
         });

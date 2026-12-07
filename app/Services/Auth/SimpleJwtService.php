@@ -28,7 +28,7 @@ class SimpleJwtService
         ]));
 
         $payload = self::base64UrlEncode(json_encode([
-            'iss' => config('app.url', 'http://127.0.0.1:8000'),
+            'iss' => config('app.url'),
             'sub' => $user->id,
             'canonical_sub' => 'usr:' . $user->id,
             'principal_type' => 'employee',
@@ -41,10 +41,20 @@ class SimpleJwtService
             'exp' => (int) floor($now) + $ttlSeconds,
         ]));
 
-        $secret = config('app.key');
+        $secret = self::signingKey();
         $signature = self::base64UrlEncode(hash_hmac('sha256', "{$header}.{$payload}", $secret, true));
 
         return "{$header}.{$payload}.{$signature}";
+    }
+
+    protected static function signingKey(): string
+    {
+        $secret = (string) config('app.key');
+        if ($secret === '') {
+            throw new \RuntimeException('Application key (APP_KEY) is not configured for JWT signing.');
+        }
+
+        return $secret;
     }
 
     /**
@@ -62,7 +72,7 @@ class SimpleJwtService
 
         [$headerB64, $payloadB64, $sigB64] = $parts;
 
-        $secret = config('app.key');
+        $secret = self::signingKey();
         $expectedSig = self::base64UrlEncode(hash_hmac('sha256', "{$headerB64}.{$payloadB64}", $secret, true));
 
         if (! hash_equals($expectedSig, $sigB64)) {
@@ -147,6 +157,11 @@ class SimpleJwtService
         }
 
         [$headerB64, $payloadB64, $sigB64] = $parts;
+
+        $expectedSig = self::base64UrlEncode(hash_hmac('sha256', "{$headerB64}.{$payloadB64}", self::signingKey(), true));
+        if (! hash_equals($expectedSig, $sigB64)) {
+            return false;
+        }
 
         $payload = json_decode(self::base64UrlDecode($payloadB64), true);
         if (! $payload || ! isset($payload['exp'])) {

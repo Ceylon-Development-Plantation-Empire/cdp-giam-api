@@ -4,6 +4,8 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\AuditLog;
+use App\Models\Project;
+use App\Models\User;
 use App\Services\Audit\AuditLoggerService;
 use App\Services\Report\AccessReportQueryService;
 use App\Services\Report\CsvReportGenerator;
@@ -29,7 +31,7 @@ class ReportController extends Controller
     {
         $query = $this->queryService->buildQuery($request);
 
-        $perPage = min(max($request->integer('per_page', 25), 1), 100);
+        $perPage = $this->perPage($request, 25);
         $records = $query->paginate($perPage);
 
         return response()->json($records);
@@ -146,5 +148,70 @@ class ReportController extends Controller
         $filename = 'audit_logs_report_' . now()->format('Ymd_His') . '.csv';
 
         return $this->csvGenerator->streamAuditReport($query, $filename);
+    }
+
+    /**
+     * Password rollout readiness report: per-project Set vs Pending user counts and allow_giam_passwords state.
+     */
+    public function passwordRollout(): JsonResponse
+    {
+        return response()->json([
+            'status' => 'success',
+            'data' => self::computePasswordRollout(),
+        ]);
+    }
+
+    /**
+     * Shared query for password rollout status (used by both API and Artisan command).
+     *
+     * @return array<string, mixed>
+     */
+    public static function computePasswordRollout(): array
+    {
+        $projects = Project::with('integration')
+            ->orderBy('name')
+            ->get();
+
+        $rows = [];
+        foreach ($projects as $project) {
+            $baseQuery = User::query()
+                ->join('user_project_access', 'users.id', '=', 'user_project_access.user_id')
+                ->where('user_project_access.project_id', $project->id)
+                ->where('user_project_access.status', 'ACTIVE')
+                ->where('users.is_active', true);
+
+            $total = (clone $baseQuery)->count();
+            $pending = (clone $baseQuery)->where(function ($q) {
+                $q->where('users.must_change_password', true)
+                  ->orWhereNotNull('users.temp_password_expires_at');
+            })->count();
+
+            $rows[] = [
+                'project_id' => $project->id,
+                'project_code' => $project->code,
+                'project_name' => $project->name,
+                'allow_giam_passwords' => (bool) ($project->integration?->allow_giam_passwords ?? false),
+                'total_active_users' => $total,
+                'password_set_count' => $total - $pending,
+                'password_pending_count' => $pending,
+            ];
+        }
+
+        $globalTotal = User::where('is_active', true)->count();
+        $globalPending = User::where('is_active', true)
+            ->where(function ($q) {
+                $q->where('must_change_password', true)
+                  ->orWhereNotNull('temp_password_expires_at');
+            })
+            ->count();
+
+        return [
+            'summary' => [
+                'total_active_users' => $globalTotal,
+                'password_set_count' => $globalTotal - $globalPending,
+                'password_pending_count' => $globalPending,
+            ],
+            'projects' => $rows,
+        ];
     }
 }

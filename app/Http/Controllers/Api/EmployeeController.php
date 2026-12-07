@@ -12,6 +12,7 @@ use App\Services\User\UserCreationService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
+use Illuminate\Support\Facades\DB;
 
 class EmployeeController extends Controller
 {
@@ -52,8 +53,9 @@ class EmployeeController extends Controller
             $query->whereDoesntHave('user');
         }
 
+        $perPage = $this->perPage($request);
         $employees = $query->orderBy('created_at', 'desc')
-                           ->paginate($request->integer('per_page', 15));
+                           ->paginate($perPage);
 
         return EmployeeResource::collection($employees);
     }
@@ -114,23 +116,30 @@ class EmployeeController extends Controller
             ->firstOrFail();
 
         $beforeData = $employee->toArray();
-        $employee->update(['is_active' => false]);
-        $employee->delete();
 
-        // Also deactivate linked user if present
-        if ($employee->user) {
-            $employee->user->update(['is_active' => false, 'can_login' => false]);
-        }
+        DB::transaction(function () use ($request, $employee, $beforeData) {
+            $employee->update(['is_active' => false]);
+            $employee->delete();
 
-        $this->auditLogger->log(
-            action: 'EMPLOYEE_DEACTIVATED',
-            entityType: 'Employee',
-            entityId: $employee->employee_code,
-            beforeData: $beforeData,
-            afterData: null,
-            status: 'SUCCESS',
-            actorUserId: $request->user()?->id
-        );
+            // Delegate linked user deactivation so JWT/sessions are revoked and DEACTIVATE_USER SyncJobs are queued
+            if ($employee->user) {
+                $this->userCreationService->updateUserStatus(
+                    $employee->user,
+                    ['is_active' => false, 'can_login' => false],
+                    $request->user()
+                );
+            }
+
+            $this->auditLogger->log(
+                action: 'EMPLOYEE_DEACTIVATED',
+                entityType: 'Employee',
+                entityId: $employee->employee_code,
+                beforeData: $beforeData,
+                afterData: null,
+                status: 'SUCCESS',
+                actorUserId: $request->user()?->id
+            );
+        });
 
         return response()->json([
             'status' => 'success',
