@@ -16,7 +16,7 @@ class OnboardProjectCommand extends Command
      * @var string
      */
     protected $signature = 'giam:onboard-project 
-                            {code : Canonical project code (e.g. credix, stockly, centrix)}';
+                            {code : Canonical project code (e.g. centrix)}';
 
     /**
      * The console command description.

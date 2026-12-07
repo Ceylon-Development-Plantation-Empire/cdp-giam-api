@@ -15,7 +15,7 @@ class CreateProjectApiKeyCommand extends Command
      * @var string
      */
     protected $signature = 'giam:create-project-api-key 
-                            {project_code : Canonical project code (e.g. centrix, hrms)}
+                            {project_code : Canonical project code (e.g. centrix)}
                             {--name=Primary : Descriptive name for the API key}
                             {--expires-in-days= : Optional expiration duration in days}';
 

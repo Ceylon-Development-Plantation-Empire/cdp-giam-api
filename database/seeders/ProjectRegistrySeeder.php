@@ -29,14 +29,23 @@ class ProjectRegistrySeeder extends Seeder
         $projectCodes = array_keys(config('projects.definitions', []));
 
         foreach ($projectCodes as $code) {
-            $integ = config("projects.definitions.{$code}.integration", []);
-            $clientIdKey = $integ['client_id_config_key'] ?? null;
-            $clientSecretKey = $integ['client_secret_config_key'] ?? null;
-            $hasClientId = $clientIdKey && ! empty(trim((string) config($clientIdKey)));
-            $hasSecret = $clientSecretKey && ! empty(trim((string) config($clientSecretKey)));
+            $definition = config("projects.definitions.{$code}", []);
+            $integ = $definition['integration'] ?? [];
 
-            // If project has client_id configured or partial credentials, enforce strict verification
-            $strict = ($hasClientId || $hasSecret || ($code === 'centrix' && config('services.centrix.client_id') !== null));
+            // No credentials in .env = project not set up yet: register it offline, never crash.
+            // Any credential set (even only one) = operator is setting it up: enforce strict checks,
+            // so a half-filled .env fails fast with the missing key name (credential or URL).
+            $configKeys = array_filter([
+                $integ['client_id_config_key'] ?? null,
+                $integ['client_secret_config_key'] ?? null,
+            ]);
+            $strict = false;
+            foreach ($configKeys as $configKey) {
+                if (trim((string) config($configKey)) !== '') {
+                    $strict = true;
+                    break;
+                }
+            }
 
             $service->onboard($code, strict: $strict);
         }
