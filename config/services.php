@@ -38,23 +38,6 @@ return [
         'client_secret' => env('CENTRIX_CLIENT_SECRET'),
     ],
 
-    'hrms' => [
-        'api_url' => env('HRMS_API_BASE_URL'),
-        'client_id' => env('HRMS_CLIENT_ID'),
-        'client_secret' => env('HRMS_CLIENT_SECRET'),
-    ],
-
-    'payroll' => [
-        'api_url' => env('PAYROLL_API_BASE_URL'),
-        'client_id' => env('PAYROLL_CLIENT_ID'),
-        'client_secret' => env('PAYROLL_CLIENT_SECRET'),
-    ],
-
-    'stockly' => [
-        'base_url' => env('STOCKLY_BASE_URL', ''),
-        'api_url' => env('STOCKLY_API_BASE_URL', ''),
-    ],
-
     'project_api_keys' => [
         'pepper' => env('GIAM_API_KEY_PEPPER', env('APP_ENV') === 'production' ? '' : env('APP_KEY')),
     ],
