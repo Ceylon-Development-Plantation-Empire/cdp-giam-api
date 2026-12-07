@@ -31,7 +31,6 @@ class AccessReportQueryService
             'user.employee.branch',
             'project',
             'roles',
-            'permissions',
         ]);
 
         if ($has('project_id')) {

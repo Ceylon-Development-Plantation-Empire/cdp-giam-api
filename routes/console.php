@@ -46,3 +46,9 @@ Schedule::call(function () {
         ->where('created_at', '<', now()->subHours(24))
         ->delete();
 })->dailyAt('02:00')->name('purge-expired-sso-codes');
+
+// Scheduled daily cleanup of expired private bulk-import error-report CSVs (14-day retention)
+Schedule::command('giam:cleanup-import-errors --days=14')->dailyAt('03:00')->name('cleanup-expired-import-error-reports');
+
+// Scheduled recovery of stale PROCESSING bulk-import jobs (worker crash / timeout)
+Schedule::command('giam:recover-stale-imports --minutes=15')->everyFiveMinutes()->name('recover-stale-import-jobs');

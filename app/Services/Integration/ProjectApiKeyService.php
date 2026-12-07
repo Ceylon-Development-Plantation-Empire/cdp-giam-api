@@ -135,10 +135,13 @@ class ProjectApiKeyService
      */
     public function hashSecret(string $secret): string
     {
-        $pepper = config('services.project_api_keys.pepper') ?: config('app.key');
+        $configuredPepper = config('services.project_api_keys.pepper');
+        $pepper = app()->isProduction()
+            ? $configuredPepper
+            : ($configuredPepper ?: config('app.key'));
 
         if (empty($pepper)) {
-            throw new InvalidArgumentException('Server-side encryption key or pepper is not configured.');
+            throw new InvalidArgumentException('GIAM_API_KEY_PEPPER must be configured in production.');
         }
 
         return hash_hmac('sha256', $secret, $pepper);

@@ -16,7 +16,7 @@ class ProjectCatalogController extends Controller
     ) {}
 
     /**
-     * Display the RBAC catalog (modules, roles, permissions) for a project.
+     * Display a project's role names (the only catalog data GIAM uses).
      */
     public function show(Request $request, int|string $projectId): ProjectCatalogResource
     {
@@ -24,11 +24,7 @@ class ProjectCatalogController extends Controller
 
         $project = Project::with([
             'integration',
-            'modules' => fn ($q) => $activeOnly ? $q->where('is_active', true) : $q,
             'roles' => fn ($q) => $activeOnly ? $q->where('is_active', true) : $q,
-            'permissionGroups' => fn ($q) => $activeOnly ? $q->where('is_active', true) : $q,
-            'permissionGroups.permissions' => fn ($q) => $activeOnly ? $q->where('is_active', true) : $q,
-            'permissions' => fn ($q) => $activeOnly ? $q->where('is_active', true) : $q,
         ])
         ->where('id', $projectId)
         ->orWhere('code', $projectId)
@@ -51,7 +47,7 @@ class ProjectCatalogController extends Controller
 
         return response()->json([
             'status' => 'success',
-            'message' => "Successfully synchronized RBAC catalog for project [{$project->name}].",
+            'message' => "Successfully synchronized role names for project [{$project->name}].",
             'data' => array_merge(['project_code' => $project->code], $stats),
         ]);
     }

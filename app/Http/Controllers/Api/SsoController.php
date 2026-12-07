@@ -72,7 +72,8 @@ class SsoController extends Controller
             clientId: $request->input('client_id'),
             clientSecret: $request->input('client_secret'),
             externalRef: $request->input('external_ref'),
-            sessionId: $request->input('session_id')
+            sessionId: $request->input('session_id'),
+            clientIp: $request->ip() ?? '127.0.0.1'
         );
 
         return response()->json($result);

@@ -2,6 +2,8 @@
 
 namespace App\Http\Requests\Project;
 
+use App\Services\Security\UrlSecurityValidator;
+use Closure;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -22,12 +24,25 @@ class UpdateProjectRequest extends FormRequest
      */
     public function rules(): array
     {
-        $projectId = $this->route('id') ?? $this->route('project');
+        $urlValidator = app(UrlSecurityValidator::class);
 
         return [
             'name' => ['sometimes', 'required', 'string', 'max:100'],
             'description' => ['nullable', 'string'],
-            'base_url' => ['sometimes', 'required', 'url', 'max:255'],
+            'base_url' => [
+                'sometimes',
+                'required',
+                'url',
+                'max:255',
+                function (string $attribute, mixed $value, Closure $fail) use ($urlValidator) {
+                    if (is_string($value)) {
+                        $check = $urlValidator->validate($value);
+                        if (! $check['valid']) {
+                            $fail($check['error'] ?? 'Invalid base URL.');
+                        }
+                    }
+                },
+            ],
             'icon_url' => ['nullable', 'string', 'max:255'],
             'status' => ['sometimes', Rule::in(['active', 'maintenance', 'disabled'])],
         ];

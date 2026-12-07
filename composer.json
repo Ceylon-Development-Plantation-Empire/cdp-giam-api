@@ -46,6 +46,13 @@
             "@php artisan key:generate --ansi",
             "@php -r \"file_exists('database/database.sqlite') || touch('database/database.sqlite');\"",
             "@php artisan migrate --ansi"
+        ],
+        "dev-import-worker": [
+            "Composer\\Config::disableProcessTimeout",
+            "powershell -ExecutionPolicy Bypass -File scripts/run-import-worker.ps1"
+        ],
+        "dev-worker-status": [
+            "powershell -ExecutionPolicy Bypass -File scripts/run-import-worker.ps1 -Status"
         ]
     },
     "extra": {

@@ -29,7 +29,16 @@ class ProjectRegistrySeeder extends Seeder
         $projectCodes = array_keys(config('projects.definitions', []));
 
         foreach ($projectCodes as $code) {
-            $service->onboard($code, strict: false);
+            $integ = config("projects.definitions.{$code}.integration", []);
+            $clientIdKey = $integ['client_id_config_key'] ?? null;
+            $clientSecretKey = $integ['client_secret_config_key'] ?? null;
+            $hasClientId = $clientIdKey && ! empty(trim((string) config($clientIdKey)));
+            $hasSecret = $clientSecretKey && ! empty(trim((string) config($clientSecretKey)));
+
+            // If project has client_id configured or partial credentials, enforce strict verification
+            $strict = ($hasClientId || $hasSecret || ($code === 'centrix' && config('services.centrix.client_id') !== null));
+
+            $service->onboard($code, strict: $strict);
         }
     }
 }

@@ -46,12 +46,29 @@ class ProjectController extends Controller
     }
 
     /**
+     * Active projects for pick lists: id, code and name only (no integration or credential data),
+     * so people who may onboard employees can choose a real project without PROJECT_VIEW.
+     */
+    public function options(): JsonResponse
+    {
+        $projects = Project::query()
+            ->where('status', 'active')
+            ->orderBy('name')
+            ->get(['id', 'code', 'name']);
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $projects->map(fn (Project $p) => ['id' => $p->id, 'code' => $p->code, 'name' => $p->name])->values(),
+        ]);
+    }
+
+    /**
      * Display a listing of projects.
      */
     public function index(Request $request): AnonymousResourceCollection
     {
         $query = Project::with('integration')
-            ->withCount(['modules', 'roles', 'permissions']);
+            ->withCount(['roles']);
 
         if ($status = $request->input('status')) {
             $query->where('status', $status);
@@ -64,8 +81,9 @@ class ProjectController extends Controller
             });
         }
 
+        $perPage = $this->perPage($request);
         $projects = $query->orderBy('name', 'asc')
-                          ->paginate($request->integer('per_page', 15));
+                          ->paginate($perPage);
 
         return ProjectResource::collection($projects);
     }
@@ -76,7 +94,7 @@ class ProjectController extends Controller
     public function show(int|string $id): ProjectResource
     {
         $project = Project::with('integration')
-            ->withCount(['modules', 'roles', 'permissions'])
+            ->withCount(['roles'])
             ->where('id', $id)
             ->orWhere('code', $id)
             ->firstOrFail();

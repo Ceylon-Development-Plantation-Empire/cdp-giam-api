@@ -71,7 +71,6 @@ class StoreProjectRequest extends FormRequest
                     }
                 },
             ],
-            'allowed_user_fields' => ['nullable', 'array'],
         ];
     }
 }

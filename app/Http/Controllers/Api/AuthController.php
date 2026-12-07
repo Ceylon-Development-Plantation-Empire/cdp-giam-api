@@ -36,46 +36,36 @@ class AuthController extends Controller
             request: $request,
             remember: (bool) $request->input('remember', false)
         );
+        $payload = $this->buildAuthUserPayload($user);
+        if (! ($request->input('client_type') === 'browser' || $request->header('X-Auth-Channel') === 'browser')) {
+            $token = \App\Services\Auth\SimpleJwtService::generateToken($user);
+            $payload['token'] = $token;
+            $payload['token_type'] = 'Bearer';
+        }
 
         return response()->json([
             'status' => 'success',
             'message' => 'Login successful.',
-            'data' => [
-                'user' => [
-                    'id' => $user->id,
-                    'employee_code' => $user->employee_code,
-                    'name' => $user->name,
-                    'username' => $user->username,
-                    'email' => $user->email,
-                    'user_type' => $user->user_type,
-                    'is_active' => $user->is_active,
-                    'can_login' => $user->can_login,
-                    'must_change_password' => (bool) $user->must_change_password,
-                    'self_service_reset_count' => (int) $user->self_service_reset_count,
-                    'last_login_at' => $user->last_login_at?->toIso8601String(),
-                ],
-                'employee' => $user->employee ? [
-                    'id' => $user->employee->id,
-                    'employee_code' => $user->employee->employee_code,
-                    'full_name' => $user->employee->full_name,
-                    'name_with_initials' => $user->employee->name_with_initials,
-                    'employee_type' => $user->employee->employee_type,
-                    'department_code' => $user->employee->department_code,
-                    'designation_code' => $user->employee->designation_code,
-                    'branch_code' => $user->employee->branch_code,
-                ] : null,
-                'roles' => $user->roles->pluck('name')->toArray(),
-                'permissions' => $user->getAllPermissions()->pluck('name')->toArray(),
-                'modules' => $user->getAllPermissions()->map(fn ($p) => $p->permissionGroup?->module?->code)->filter()->unique()->values()->toArray(),
-                'token' => \App\Services\Auth\SimpleJwtService::generateToken($user),
-                'token_type' => 'Bearer',
-            ],
-        ]);
+            'data' => $payload,
+        ])->withCookie(cookie(
+            name: 'giam_jwt_token',
+            value: $token ?? \App\Services\Auth\SimpleJwtService::generateToken($user),
+            minutes: 1440,
+            path: '/',
+            domain: config('session.domain'),
+            secure: (bool) (config('session.secure', false) || $request->isSecure()),
+            httpOnly: true,
+            raw: false,
+            sameSite: config('session.same_site', 'lax')
+        ));
     }
 
     public function logout(Request $request): JsonResponse
     {
         $bearer = $request->bearerToken();
+        if (! $bearer && $request->hasCookie('giam_jwt_token')) {
+            $bearer = $request->cookie('giam_jwt_token');
+        }
         if (! $bearer && isset($_SERVER['HTTP_AUTHORIZATION'])) {
             if (preg_match('/Bearer\s+(\S+)/i', $_SERVER['HTTP_AUTHORIZATION'], $matches)) {
                 $bearer = $matches[1];
@@ -93,44 +83,55 @@ class AuthController extends Controller
         return response()->json([
             'status' => 'success',
             'message' => 'Successfully logged out.',
-        ]);
+        ])->withoutCookie('giam_jwt_token', '/', config('session.domain'));
     }
 
     public function me(Request $request): JsonResponse
     {
-        $user = $request->user()->load(['employee', 'roles.permissions']);
-
         return response()->json([
             'status' => 'success',
-            'data' => [
-                'user' => [
-                    'id' => $user->id,
-                    'employee_code' => $user->employee_code,
-                    'name' => $user->name,
-                    'username' => $user->username,
-                    'email' => $user->email,
-                    'user_type' => $user->user_type,
-                    'is_active' => $user->is_active,
-                    'can_login' => $user->can_login,
-                    'must_change_password' => (bool) $user->must_change_password,
-                    'self_service_reset_count' => (int) $user->self_service_reset_count,
-                    'last_login_at' => $user->last_login_at?->toIso8601String(),
-                ],
-                'employee' => $user->employee ? [
-                    'id' => $user->employee->id,
-                    'employee_code' => $user->employee->employee_code,
-                    'full_name' => $user->employee->full_name,
-                    'name_with_initials' => $user->employee->name_with_initials,
-                    'employee_type' => $user->employee->employee_type,
-                    'department_code' => $user->employee->department_code,
-                    'designation_code' => $user->employee->designation_code,
-                    'branch_code' => $user->employee->branch_code,
-                ] : null,
-                'roles' => $user->roles->pluck('name')->toArray(),
-                'permissions' => $user->getAllPermissions()->pluck('name')->toArray(),
-                'modules' => $user->getAllPermissions()->map(fn ($p) => $p->permissionGroup?->module?->code)->filter()->unique()->values()->toArray(),
-            ],
+            'data' => $this->buildAuthUserPayload($request->user()),
         ]);
+    }
+
+    /**
+     * Build the standard authenticated user + employee + RBAC payload for login and /me.
+     *
+     * @return array<string, mixed>
+     */
+    protected function buildAuthUserPayload(\App\Models\User $user): array
+    {
+        $user->load(['employee', 'roles.permissions.permissionGroup.module']);
+        $allPermissions = $user->getAllPermissions();
+
+        return [
+            'user' => [
+                'id' => $user->id,
+                'employee_code' => $user->employee_code,
+                'name' => $user->name,
+                'username' => $user->username,
+                'email' => $user->email,
+                'user_type' => $user->user_type,
+                'is_active' => $user->is_active,
+                'can_login' => $user->can_login,
+                'must_change_password' => (bool) $user->must_change_password,
+                'self_service_reset_count' => (int) $user->self_service_reset_count,
+                'last_login_at' => $user->last_login_at?->toIso8601String(),
+            ],
+            'employee' => $user->employee ? [
+                'id' => $user->employee->id,
+                'employee_code' => $user->employee->employee_code,
+                'full_name' => $user->employee->full_name,
+                'name_with_initials' => $user->employee->name_with_initials,
+                'employee_type' => $user->employee->employee_type,
+                'department_code' => $user->employee->department_code,
+                'designation_code' => $user->employee->designation_code,
+                'branch_code' => $user->employee->branch_code,
+            ] : null,
+            'roles' => $user->roles->pluck('name')->toArray(),
+            'permissions' => $allPermissions->pluck('name')->toArray(),
+            'modules' => $allPermissions->map(fn ($p) => $p->permissionGroup?->module?->code)->filter()->unique()->values()->toArray(),
+        ];
     }
 
     public function changePassword(Request $request): JsonResponse
@@ -157,6 +158,11 @@ class AuthController extends Controller
             ], 422);
         }
 
+        $wasForcedTempChange = (bool) $user->must_change_password;
+        if (! $wasForcedTempChange) {
+            $this->securityService->enforcePasswordChangeLimit($user);
+        }
+
         // Authoritatively enforce password policy
         $this->securityService->enforcePasswordPolicy($request->input('new_password'));
 
@@ -164,9 +170,14 @@ class AuthController extends Controller
         $newHash = Hash::make($request->input('new_password'));
         $user->password = $newHash;
         $user->must_change_password = false;
+        $user->temp_password_expires_at = null;
+        if ($wasForcedTempChange && ! empty($user->email) && is_null($user->email_verified_at)) {
+            $user->email_verified_at = now();
+        }
         $user->password_changed_at = now();
         $user->failed_login_attempts = 0;
         $user->lockout_until = null;
+        $this->securityService->recordPasswordChange($user, $wasForcedTempChange);
         $user->save();
 
         // Safe audit log (ZERO passwords or verifiers logged)
@@ -182,8 +193,8 @@ class AuthController extends Controller
         // Propagate updated bcrypt verifier to downstream projects
         $this->projectionService->syncCredentialChange($user, $newHash);
 
-        // Revoke all existing JWTs for this user across all sessions
-        \App\Services\Auth\SimpleJwtService::revokeAllForUser($user->id);
+        // Sign the user out everywhere (JWTs, web sessions, remember-me)
+        app(\App\Services\Auth\SessionRevocationService::class)->revokeAll($user, 'PASSWORD_CHANGED');
 
         return response()->json([
             'status' => 'success',
@@ -267,9 +278,7 @@ class AuthController extends Controller
         // Return only ACTIVE assigned projects for the authenticated user
         $accesses = UserProjectAccess::with([
             'project.integration',
-            'project.modules',
             'roles',
-            'permissions',
         ])
             ->where('user_id', $user->id)
             ->where('status', 'ACTIVE')
@@ -291,21 +300,6 @@ class AuthController extends Controller
                 'is_active' => (bool) $r->is_active,
             ])->values()->toArray();
 
-            // Downstream project modules (for reference)
-            $modules = $project->modules->map(fn ($m) => [
-                'id' => $m->id,
-                'code' => $m->code,
-                'name' => $m->name,
-                'description' => $m->description,
-            ])->values()->toArray();
-
-            // Directly assigned permissions (fine-grained overrides)
-            $directPerms = $access->permissions->map(fn ($p) => [
-                'id' => $p->id,
-                'name' => $p->name,
-                'code' => $p->code,
-                'is_granted' => (bool) ($p->pivot->is_granted ?? true),
-            ])->values()->toArray();
 
             return [
                 'id' => $project->id,
@@ -317,14 +311,8 @@ class AuthController extends Controller
                 'launch_url' => $launchUrl,
                 'sso_enabled' => (bool) ($integration?->sso_enabled ?? false),
                 'roles' => $assignedRoles,
-                'modules' => $modules,
-                'permission_groups' => [], // Do not fabricate local role-to-permission mapping from catalog
-                'permissions' => $directPerms,
                 'assigned_roles_count' => count($assignedRoles),
-                'direct_permission_overrides_count' => count($directPerms),
-                'modules_count' => count($modules),
                 'roles_count' => count($assignedRoles),
-                'permissions_count' => count($directPerms),
             ];
         });
 

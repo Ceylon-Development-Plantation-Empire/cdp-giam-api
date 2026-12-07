@@ -28,8 +28,11 @@ class SimpleJwtService
         ]));
 
         $payload = self::base64UrlEncode(json_encode([
-            'iss' => config('app.url', 'http://127.0.0.1:8000'),
+            'iss' => config('app.url'),
             'sub' => $user->id,
+            'canonical_sub' => 'usr:' . $user->id,
+            'principal_type' => 'employee',
+            'guard' => 'web',
             'username' => $user->username,
             'employee_code' => $user->employee_code,
             'jti' => bin2hex(random_bytes(16)),
@@ -38,10 +41,20 @@ class SimpleJwtService
             'exp' => (int) floor($now) + $ttlSeconds,
         ]));
 
-        $secret = config('app.key');
+        $secret = self::signingKey();
         $signature = self::base64UrlEncode(hash_hmac('sha256', "{$header}.{$payload}", $secret, true));
 
         return "{$header}.{$payload}.{$signature}";
+    }
+
+    protected static function signingKey(): string
+    {
+        $secret = (string) config('app.key');
+        if ($secret === '') {
+            throw new \RuntimeException('Application key (APP_KEY) is not configured for JWT signing.');
+        }
+
+        return $secret;
     }
 
     /**
@@ -59,7 +72,7 @@ class SimpleJwtService
 
         [$headerB64, $payloadB64, $sigB64] = $parts;
 
-        $secret = config('app.key');
+        $secret = self::signingKey();
         $expectedSig = self::base64UrlEncode(hash_hmac('sha256', "{$headerB64}.{$payloadB64}", $secret, true));
 
         if (! hash_equals($expectedSig, $sigB64)) {
@@ -72,6 +85,27 @@ class SimpleJwtService
         }
 
         if (time() > $payload['exp']) {
+            return null;
+        }
+
+        // Verify guard
+        if (isset($payload['guard']) && $payload['guard'] !== 'web') {
+            return null;
+        }
+
+        // Canonical subject must begin with 'usr:' if present
+        if (isset($payload['canonical_sub']) && ! str_starts_with((string) $payload['canonical_sub'], 'usr:')) {
+            return null;
+        }
+
+        // Employee subject must be strictly integer or purely decimal digits string
+        // Strictly prevents PHP type coercion of UUIDs beginning with decimal digits (e.g. '123e4567-...')
+        if (! is_int($payload['sub']) && (! is_string($payload['sub']) || ! ctype_digit($payload['sub']))) {
+            return null;
+        }
+
+        $userId = (int) $payload['sub'];
+        if ($userId <= 0) {
             return null;
         }
 
@@ -123,6 +157,11 @@ class SimpleJwtService
         }
 
         [$headerB64, $payloadB64, $sigB64] = $parts;
+
+        $expectedSig = self::base64UrlEncode(hash_hmac('sha256', "{$headerB64}.{$payloadB64}", self::signingKey(), true));
+        if (! hash_equals($expectedSig, $sigB64)) {
+            return false;
+        }
 
         $payload = json_decode(self::base64UrlDecode($payloadB64), true);
         if (! $payload || ! isset($payload['exp'])) {

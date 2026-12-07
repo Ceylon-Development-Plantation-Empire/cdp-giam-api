@@ -53,11 +53,9 @@ class ProjectRbacDiscoveryService
                 throw new RuntimeException("Malformed JSON response received from project [{$project->code}].");
             }
 
+            // Only role names are used: the project owns modules and permissions.
             return [
-                'modules' => $data['modules'] ?? [],
                 'roles' => $data['roles'] ?? [],
-                'permissionGroups' => $data['permissionGroups'] ?? $data['permission_groups'] ?? [],
-                'permissions' => $data['permissions'] ?? [],
             ];
         } catch (Exception $e) {
             throw new RuntimeException("Downstream discovery error for [{$project->code}]: {$e->getMessage()}", 0, $e);

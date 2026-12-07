@@ -16,7 +16,7 @@ use Illuminate\Support\Facades\Route;
 
 Route::prefix('v1')->group(function () {
     // Authenticated SSO Browser & API Authorization Handoff
-    Route::middleware([AuthenticateGiamSessionOrBearer::class, 'giam.can_login', 'throttle:sso'])->group(function () {
+    Route::middleware([AuthenticateGiamSessionOrBearer::class, 'giam.can_login', 'giam.password_changed', 'throttle:sso'])->group(function () {
         Route::match(['get', 'post'], '/sso/authorize', [SsoController::class, 'authorize']);
     });
 
