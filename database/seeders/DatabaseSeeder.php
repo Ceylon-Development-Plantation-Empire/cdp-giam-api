@@ -19,6 +19,7 @@ class DatabaseSeeder extends Seeder
         $this->call([
             OrgStructureSeeder::class,
             GiamRbacSeeder::class,
+            UserSeeder::class,
             ProjectRegistrySeeder::class,
         ]);
 
