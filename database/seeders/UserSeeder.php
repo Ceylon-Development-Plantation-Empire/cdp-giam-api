@@ -2,9 +2,11 @@
 
 namespace Database\Seeders;
 
+use App\Models\Role;
 use App\Models\User;
 use Illuminate\Database\Seeder;
 use Illuminate\Support\Facades\Hash;
+use Spatie\Permission\PermissionRegistrar;
 
 /**
  * Initial GIAM Super Admin, same account as the other CDP projects (Inventory, Onboarding):
@@ -16,12 +18,20 @@ use Illuminate\Support\Facades\Hash;
  * - must_change_password is set on creation, so the first sign-in forces a new password
  *   that meets the GIAM password policy.
  *
- * Requires the Super Admin role, so run GiamRbacSeeder first.
+ * If the Super Admin role is missing, GiamRbacSeeder runs first, so this seeder works on its own
+ * and in any order.
  */
 class UserSeeder extends Seeder
 {
     public function run(): void
     {
+        if (! Role::where('name', 'Super Admin')->where('guard_name', 'web')->exists()) {
+            $this->call(GiamRbacSeeder::class);
+        }
+
+        // A stale permission cache on the server can hide a role that exists in the database
+        app(PermissionRegistrar::class)->forgetCachedPermissions();
+
         $user = User::firstOrCreate(
             ['username' => 'devadmin'],
             [
