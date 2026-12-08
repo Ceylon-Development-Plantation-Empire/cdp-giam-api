@@ -205,7 +205,7 @@ class PendingCredentialDeliveryService
             'not_permitted' => $notPermitted,
             'message' => count($claimedIds) === 0
                 ? 'No active accounts are waiting for credentials in this selection.'
-                : 'Credentials are being sent to '.count($claimedIds).' active account(s).',
+                : 'Credentials for '.count($claimedIds).' active account(s) are queued and will be sent within about a minute.',
         ];
     }
 
