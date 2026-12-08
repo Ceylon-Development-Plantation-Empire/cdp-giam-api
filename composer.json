@@ -47,12 +47,9 @@
             "@php -r \"file_exists('database/database.sqlite') || touch('database/database.sqlite');\"",
             "@php artisan migrate --ansi"
         ],
-        "dev-import-worker": [
+        "dev-cron": [
             "Composer\\Config::disableProcessTimeout",
-            "powershell -ExecutionPolicy Bypass -File scripts/run-import-worker.ps1"
-        ],
-        "dev-worker-status": [
-            "powershell -ExecutionPolicy Bypass -File scripts/run-import-worker.ps1 -Status"
+            "@php artisan schedule:work"
         ]
     },
     "extra": {
