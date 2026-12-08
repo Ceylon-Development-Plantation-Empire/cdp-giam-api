@@ -32,6 +32,9 @@ use Symfony\Component\HttpKernel\Exception\HttpException;
  */
 class BulkImportService
 {
+    /** The ImportJob being processed, recorded on users created by it (credentials are sent later). */
+    protected ?int $currentImportJobId = null;
+
     public function __construct(
         protected AuditLoggerService $auditLogger,
         protected UserCreationService $userCreationService,
@@ -298,7 +301,12 @@ class BulkImportService
             throw new \RuntimeException('The account that started this import no longer exists or is deactivated. Start the import again.');
         }
 
-        $result = $this->importEntity($job->entity_type, $job->file_path, $actor);
+        $this->currentImportJobId = $job->id;
+        try {
+            $result = $this->importEntity($job->entity_type, $job->file_path, $actor);
+        } finally {
+            $this->currentImportJobId = null;
+        }
 
         $successful = $result['summary']['successful'] ?? $result['successful'] ?? 0;
         $failed = $result['summary']['failed'] ?? $result['failed'] ?? 0;
@@ -691,7 +699,6 @@ class BulkImportService
         foreach ($chunk as $item) {
             $rowNumber = $item['row_number'];
             $data = $item['data'];
-            $pendingDelivery = null;
 
             DB::beginTransaction();
             try {
@@ -705,9 +712,7 @@ class BulkImportService
                     $preloadedRoles,
                     $preloadedUnique
                 );
-                if (is_array($deferred) && isset($deferred['pending_delivery'])) {
-                    $pendingDelivery = $deferred['pending_delivery'];
-                } elseif ($deferred !== null) {
+                if ($deferred !== null) {
                     $deferredManagers[] = $deferred;
                 }
                 DB::commit();
@@ -727,15 +732,6 @@ class BulkImportService
                     'error' => $e->getMessage(),
                 ];
                 continue;
-            }
-
-            if ($pendingDelivery !== null) {
-                app(\App\Services\Auth\PasswordSecurityService::class)->deliverTemporaryPassword(
-                    $pendingDelivery['user'],
-                    $pendingDelivery['password'],
-                    false,
-                    $actor
-                );
             }
         }
     }
@@ -1131,22 +1127,25 @@ class BulkImportService
                     $actor, $existingUser, 'USER_UPDATE', ($filteredData['user_type'] ?? null) === 'admin'
                 );
             }
-            $rawPassword = null;
             if (! $existingUser) {
-                $securityService = app(\App\Services\Auth\PasswordSecurityService::class);
                 $isTemp = empty($data['password']);
-                if (! $isTemp) {
+                if ($isTemp) {
+                    // No credentials are generated for delivery during a bulk upload. The account gets a
+                    // random password nobody knows, already expired so it can never be used to sign in,
+                    // and waits as PENDING until an admin explicitly sends credentials (inactive or
+                    // disabled accounts are never sent any).
+                    $filteredData['password'] = Hash::make(\Illuminate\Support\Str::random(64));
+                    $filteredData['must_change_password'] = true;
+                    $filteredData['temp_password_expires_at'] = now()->subMinute();
+                    $filteredData['credentials_status'] = 'PENDING';
+                    $filteredData['credentials_import_job_id'] = $this->currentImportJobId;
+                } else {
                     // A password given in the file must meet the same policy as the user page
-                    $securityService->enforcePasswordPolicy((string) $data['password']);
+                    app(\App\Services\Auth\PasswordSecurityService::class)->enforcePasswordPolicy((string) $data['password']);
+                    $filteredData['password'] = Hash::make((string) $data['password']);
+                    $filteredData['must_change_password'] = ! empty($data['must_change_password']);
+                    $filteredData['temp_password_expires_at'] = $filteredData['must_change_password'] ? now()->addHours((int) config('auth.temp_password_expiry_hours', 72)) : null;
                 }
-                $rawPassword = ! $isTemp
-                    ? (string) $data['password']
-                    : (empty($filteredData['email'])
-                        ? $securityService->generateSmsTemporaryPassword()
-                        : $securityService->generateTemporaryPassword());
-                $filteredData['password'] = Hash::make($rawPassword);
-                $filteredData['must_change_password'] = $isTemp || ! empty($data['must_change_password']);
-                $filteredData['temp_password_expires_at'] = $filteredData['must_change_password'] ? now()->addHours(72) : null;
             }
 
             foreach ($resolvedCodes as $codeCol => $codeVal) {
@@ -1173,10 +1172,6 @@ class BulkImportService
 
             if ($canonicalRoleName !== null) {
                 $user->syncRoles([$canonicalRoleName]);
-            }
-
-            if (! $existingUser && $user->must_change_password && $rawPassword !== null) {
-                return ['pending_delivery' => ['user' => $user, 'password' => $rawPassword]];
             }
 
             return null;

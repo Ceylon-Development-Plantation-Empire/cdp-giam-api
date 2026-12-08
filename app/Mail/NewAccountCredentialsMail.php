@@ -29,7 +29,7 @@ class NewAccountCredentialsMail extends Mailable
         ?CarbonInterface $expiresAt = null
     ) {
         $this->loginUrl = $loginUrl ?: (rtrim((string) config('app.frontend_url'), '/') . '/login');
-        $expiry = ($expiresAt ?? $user->temp_password_expires_at ?? now()->addHours(72))
+        $expiry = ($expiresAt ?? $user->temp_password_expires_at ?? now()->addHours((int) config('auth.temp_password_expiry_hours', 72)))
             ->copy()
             ->setTimezone('Asia/Colombo');
         $this->expiresAtFormatted = $expiry->format('j M Y, g:i A') . ' (Sri Lanka time)';

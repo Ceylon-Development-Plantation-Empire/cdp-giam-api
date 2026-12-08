@@ -11,6 +11,7 @@ use App\Http\Controllers\Api\GiamRbacController;
 use App\Http\Controllers\Api\Integrations\ProjectResourceController;
 use App\Http\Controllers\Api\OrganizationMasterDataController;
 use App\Http\Controllers\Api\PasswordResetAssistanceAdminController;
+use App\Http\Controllers\Api\PendingCredentialController;
 use App\Http\Controllers\Api\ProjectAccessRequestController;
 use App\Http\Controllers\Api\ProjectApiKeyAdminController;
 use App\Http\Controllers\Api\ProjectCatalogController;
@@ -87,6 +88,10 @@ Route::prefix('v1')->group(function () {
         Route::prefix('users')->group(function () {
             Route::get('/template', [BulkImportController::class, 'downloadTemplate'])->defaults('entity', 'users')->middleware('giam.permission:USER_CREATE');
             Route::post('/bulk-import', [BulkImportController::class, 'import'])->defaults('entity', 'users')->middleware(['giam.permission:USER_CREATE', 'throttle:sensitive-writes']);
+
+            // First credentials for bulk-imported accounts: sent only when an admin explicitly asks
+            Route::get('/pending-credentials', [PendingCredentialController::class, 'summary'])->middleware('giam.permission:USER_UPDATE');
+            Route::post('/pending-credentials/send', [PendingCredentialController::class, 'send'])->middleware(['giam.permission:USER_UPDATE', 'throttle:sensitive-writes']);
 
             // Multi-step drafts
             Route::post('/drafts', [DraftController::class, 'store'])->middleware(['giam.permission:USER_CREATE', 'throttle:sensitive-writes']);

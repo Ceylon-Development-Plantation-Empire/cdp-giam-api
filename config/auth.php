@@ -126,4 +126,24 @@ return [
 
     'lockout_seconds' => max(60, (int) (ctype_digit((string) env('LOGIN_LOCKOUT_SECONDS', 900)) ? env('LOGIN_LOCKOUT_SECONDS', 900) : 900)),
 
+    /*
+    |--------------------------------------------------------------------------
+    | Temporary Password Lifetime (Hours)
+    |--------------------------------------------------------------------------
+    |
+    | How long a temporary password stays valid after it is issued (new
+    | account credentials, resend, admin reset, password-help reset). After
+    | this time it is rejected at sign-in and an admin must send a new one.
+    | Whole hours only, between 1 and 720 (30 days); other values fall back
+    | to 72.
+    |
+    */
+
+    'temp_password_expiry_hours' => (static function (): int {
+        $raw = (string) env('TEMP_PASSWORD_EXPIRY_HOURS', 72);
+        $hours = ctype_digit($raw) ? (int) $raw : 72;
+
+        return ($hours >= 1 && $hours <= 720) ? $hours : 72;
+    })(),
+
 ];
