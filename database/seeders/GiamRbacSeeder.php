@@ -234,5 +234,7 @@ class GiamRbacSeeder extends Seeder
                 ['description' => $description, 'is_system_reserved' => true]
             );
         }
+
+        app(PermissionRegistrar::class)->forgetCachedPermissions();
     }
 }

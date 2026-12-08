@@ -17,9 +17,9 @@ class DatabaseSeeder extends Seeder
     {
         // 1. Master Seeders
         $this->call([
-            OrgStructureSeeder::class,
             GiamRbacSeeder::class,
             UserSeeder::class,
+            OrgStructureSeeder::class,
             ProjectRegistrySeeder::class,
         ]);
 
