@@ -52,3 +52,23 @@ Schedule::command('giam:cleanup-import-errors --days=14')->dailyAt('03:00')->nam
 
 // Scheduled recovery of stale PROCESSING bulk-import jobs (worker crash / timeout)
 Schedule::command('giam:recover-stale-imports --minutes=15')->everyFiveMinutes()->name('recover-stale-import-jobs');
+
+// Queued jobs are processed by cron only: there is no long-running queue worker in this project.
+// The server cron runs `schedule:run` every minute; each entry below starts a worker that processes
+// everything waiting on its queue and then exits. withoutOverlapping stops a second copy while a
+// long run is still going (the lock is released after 15 minutes if a run dies).
+
+// Project sync, health checks and catalog sync (default queue)
+Schedule::command('queue:work database --queue=default --stop-when-empty --tries=3 --timeout=120 --memory=256')
+    ->everyMinute()
+    ->withoutOverlapping(15)
+    ->runInBackground()
+    ->name('process-default-queue');
+
+// Bulk uploads and bulk credential delivery (imports queue), kept separate so a long import
+// never delays project sync
+Schedule::command('queue:work database_imports --queue=imports --stop-when-empty --tries=2 --backoff=15 --timeout=600 --memory=256')
+    ->everyMinute()
+    ->withoutOverlapping(15)
+    ->runInBackground()
+    ->name('process-imports-queue');
