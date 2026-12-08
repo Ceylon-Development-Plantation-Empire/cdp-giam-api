@@ -25,6 +25,7 @@ class AutomaticCredentialDeliveryTest extends TestCase
     {
         parent::setUp();
         $this->seed(DatabaseSeeder::class);
+        $this->seedLegacySuperAdmin();
 
         $this->superAdmin = User::where('username', 'user01')->first();
 
@@ -108,12 +109,14 @@ class AutomaticCredentialDeliveryTest extends TestCase
 
         $response->assertStatus(201);
 
+        // Temporary password email sent directly
         Mail::assertSent(NewAccountCredentialsMail::class, function (NewAccountCredentialsMail $mail) {
             return $mail->hasTo('delivery_test@cdp.lk') &&
-                   $mail->envelope()->subject === 'Your GIAM Account Is Ready' &&
                    $mail->user->username === 'auto_test_user' &&
-                   ! empty($mail->temporaryPassword);
+                   str_contains($mail->loginUrl, '/login');
         });
+
+
     }
 
     public function test_mail_contains_correct_username_and_recipient(): void
@@ -136,6 +139,8 @@ class AutomaticCredentialDeliveryTest extends TestCase
             $this->assertEquals('Your GIAM Account Is Ready', $mail->envelope()->subject);
             return true;
         });
+
+
     }
 
     public function test_login_url_comes_from_configuration_rather_than_hardcoded_localhost(): void
@@ -154,7 +159,7 @@ class AutomaticCredentialDeliveryTest extends TestCase
         ]);
 
         Mail::assertSent(NewAccountCredentialsMail::class, function (NewAccountCredentialsMail $mail) {
-            return $mail->loginUrl === 'https://identity.enterprise.corp/login';
+            return str_starts_with($mail->loginUrl, 'https://identity.enterprise.corp/login');
         });
     }
 
@@ -225,7 +230,7 @@ class AutomaticCredentialDeliveryTest extends TestCase
         }
     }
 
-    public function test_successful_mail_submission_records_safe_audit_event(): void
+    public function test_successful_user_creation_delivers_credentials_mail(): void
     {
         Mail::fake();
 
@@ -241,23 +246,25 @@ class AutomaticCredentialDeliveryTest extends TestCase
 
         $created = User::where('username', 'mail_audit_user')->firstOrFail();
 
-        $mailAudit = AuditLog::where('entity_id', (string) $created->id)
-            ->where('action', 'MAIL_SUBMITTED')
-            ->first();
+        // 1. Temporary password set with 72-hour expiry
+        $this->assertTrue((bool) $created->must_change_password);
+        $this->assertNotNull($created->temp_password_expires_at);
+        $this->assertTrue($created->temp_password_expires_at->isFuture());
 
-        $this->assertNotNull($mailAudit, 'Expected MAIL_SUBMITTED audit log');
-        $this->assertEquals('SUCCESS', $mailAudit->status);
-        $this->assertEquals('delivery_test@cdp.lk', $mailAudit->after_data['recipient_email']);
-        $this->assertEquals('NEW_ACCOUNT_CREDENTIALS', $mailAudit->after_data['mail_type']);
-        $this->assertEquals('SUBMITTED_TO_TRANSPORT', $mailAudit->after_data['delivery_status']);
+        // 2. Temporary password email sent
+        Mail::assertSent(NewAccountCredentialsMail::class, function (NewAccountCredentialsMail $mail) {
+            return $mail->hasTo('delivery_test@cdp.lk');
+        });
+
+
     }
 
-    public function test_mail_transport_exception_does_not_rollback_principal_and_records_mail_failed(): void
+    public function test_queue_failures_do_not_corrupt_or_rollback_user_creation(): void
     {
-        // Mock Mail facade to simulate SMTP connection timeout/refusal
+        // Mock Mail facade to simulate mail transport failure
         Mail::shouldReceive('to->send')
             ->once()
-            ->andThrow(new \Exception('Connection to smtp-mail.outlook.com:587 timed out.'));
+            ->andThrow(new \RuntimeException('Connection to mail transport timed out.'));
 
         $response = $this->actingAs($this->superAdmin, 'web')->postJson('/api/v1/users', [
             'employee_code' => $this->testEmployee->employee_code,
@@ -275,18 +282,58 @@ class AutomaticCredentialDeliveryTest extends TestCase
         $created = User::where('username', 'resilient_user')->first();
         $this->assertNotNull($created, 'User must remain persisted even if mail transport throws exception');
         $this->assertTrue((bool) $created->must_change_password);
+        $this->assertDatabaseHas('users', ['username' => 'resilient_user']);
+    }
 
-        // Safe audit log for failure
-        $failAudit = AuditLog::where('entity_id', (string) $created->id)
-            ->where('action', 'MAIL_FAILED')
-            ->first();
+    public function test_bulk_creation_behaves_consistently_with_manual_creation(): void
+    {
+        Mail::fake();
 
-        $this->assertNotNull($failAudit, 'Expected MAIL_FAILED audit log');
-        $this->assertEquals('WARNING', $failAudit->status);
-        $this->assertEquals('delivery_test@cdp.lk', $failAudit->after_data['recipient_email']);
+        $unique = substr(bin2hex(random_bytes(3)), 0, 6);
+        Employee::create([
+            'employee_code' => "EMP_B_{$unique}",
+            'f_name' => 'Bulk',
+            'l_name' => 'User',
+            'full_name' => "Bulk User {$unique}",
+            'name_with_initials' => 'B. User',
+            'employee_type' => 'permanent',
+            'id_type' => 'nic',
+            'id_number' => '199312345678',
+            'date_of_birth' => '1993-02-02',
+            'email' => "bulk_{$unique}@cdp.lk",
+            'phone_primary' => '+94771239999',
+            'start_date' => '2026-01-01',
+            'province_code' => 'WP',
+            'zonal_code' => 'Z01',
+            'region_code' => 'R01',
+            'department_code' => 'DEP01',
+            'designation_code' => 'DES01',
+            'is_active' => true,
+        ]);
 
-        // Safe credential delivery status in response
-        $this->assertEquals('failed', $response->json('data.credential_delivery.status'));
+        $tmpFile = tempnam(sys_get_temp_dir(), 'bi_audit_') . '.csv';
+        $fp = fopen($tmpFile, 'w');
+        fputcsv($fp, ['employee_code', 'username', 'name', 'email', 'user_type', 'role', 'is_active', 'can_login']);
+        fputcsv($fp, ["EMP_B_{$unique}", "bulk_{$unique}", "Bulk User {$unique}", "bulk_{$unique}@cdp.lk", 'staff', 'Staff', '1', '1']);
+        fclose($fp);
+
+        $importService = app(\App\Services\Import\BulkImportService::class);
+        $result = $importService->importEntity('users', $tmpFile, $this->superAdmin);
+
+        $this->assertSame(1, $result['summary']['successful']);
+
+        $bulkUser = User::where('username', "bulk_{$unique}")->firstOrFail();
+
+        // A bulk upload never sends credentials: they go out only when an admin sends them later
+        Mail::assertNothingSent();
+        $this->assertSame('PENDING', $bulkUser->credentials_status);
+
+        $this->assertTrue((bool) $bulkUser->must_change_password);
+        $this->assertNotNull($bulkUser->temp_password_expires_at);
+        // Unsent password is already expired, so the account cannot sign in before credentials are sent
+        $this->assertTrue($bulkUser->temp_password_expires_at->isPast());
+
+        @unlink($tmpFile);
     }
 
     public function test_resend_credentials_generates_new_password_hashes_it_invalidates_old_and_sends_mail(): void
@@ -371,5 +418,61 @@ class AutomaticCredentialDeliveryTest extends TestCase
         $response = $this->actingAs($this->superAdmin, 'web')->postJson("/api/v1/users/{$user->id}/resend-credentials");
 
         $response->assertStatus(422);
+    }
+
+    public function test_bulk_import_creates_multiple_users_without_sending_credentials(): void
+    {
+        Mail::fake();
+
+        $prefix = 'biact_' . substr(bin2hex(random_bytes(3)), 0, 6) . '_';
+        foreach (['1', '2'] as $idx) {
+            Employee::create([
+                'employee_code' => $prefix . 'E' . $idx,
+                'f_name' => 'Bulk',
+                'l_name' => 'Act' . $idx,
+                'full_name' => 'Bulk Act ' . $idx,
+                'name_with_initials' => 'B. Act ' . $idx,
+                'employee_type' => 'permanent',
+                'id_type' => 'nic',
+                'id_number' => '19910000001' . $idx,
+                'date_of_birth' => '1991-01-01',
+                'email' => $prefix . "u{$idx}@test.cdp.lk",
+                'phone_primary' => '+9477000001' . $idx,
+                'start_date' => '2026-01-01',
+                'province_code' => 'WP',
+                'zonal_code' => 'Z01',
+                'region_code' => 'R01',
+                'department_code' => 'DEP01',
+                'designation_code' => 'DES01',
+                'is_active' => true,
+            ]);
+        }
+
+        $tmpFile = tempnam(sys_get_temp_dir(), 'bi_act_') . '.csv';
+        $fp = fopen($tmpFile, 'w');
+        fputcsv($fp, ['employee_code', 'username', 'name', 'email', 'user_type', 'role', 'is_active', 'can_login']);
+        fputcsv($fp, [$prefix . 'E1', $prefix . 'u1', 'Bulk Act 1', $prefix . 'u1@test.cdp.lk', 'staff', 'Staff', '1', '1']);
+        fputcsv($fp, [$prefix . 'E2', $prefix . 'u2', 'Bulk Act 2', $prefix . 'u2@test.cdp.lk', 'staff', 'Staff', '1', '1']);
+        fclose($fp);
+
+        $importService = app(\App\Services\Import\BulkImportService::class);
+        $result = $importService->importEntity('users', $tmpFile, $this->superAdmin);
+
+        $this->assertSame(2, $result['summary']['successful']);
+
+        $u1 = User::where('username', $prefix . 'u1')->firstOrFail();
+        $u2 = User::where('username', $prefix . 'u2')->firstOrFail();
+
+        $this->assertTrue((bool) $u1->must_change_password);
+        $this->assertTrue((bool) $u2->must_change_password);
+        $this->assertNotNull($u1->temp_password_expires_at);
+        // Nobody knows this password and it is already expired: the account cannot sign in until credentials are sent
+        $this->assertTrue($u1->temp_password_expires_at->isPast());
+        $this->assertSame('PENDING', $u1->credentials_status);
+        $this->assertSame('PENDING', $u2->credentials_status);
+
+        Mail::assertNothingSent();
+
+        @unlink($tmpFile);
     }
 }

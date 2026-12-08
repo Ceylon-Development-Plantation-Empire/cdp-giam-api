@@ -116,7 +116,7 @@ class UserCreationService
                     'is_active' => $employee->is_active ?? true,
                     'can_login' => $data['can_login'] ?? true,
                     'must_change_password' => true,
-                    'temp_password_expires_at' => now()->addHours(72),
+                    'temp_password_expires_at' => now()->addHours((int) config('auth.temp_password_expiry_hours', 72)),
                     'password_changed_at' => now(),
                 ]);
 
@@ -301,7 +301,7 @@ class UserCreationService
                 'is_active' => $data['is_active'] ?? true,
                 'can_login' => $data['can_login'] ?? true,
                 'must_change_password' => true,
-                'temp_password_expires_at' => $isTemporaryPassword ? now()->addHours(72) : null,
+                'temp_password_expires_at' => $isTemporaryPassword ? now()->addHours((int) config('auth.temp_password_expiry_hours', 72)) : null,
                 'password_changed_at' => now(),
             ]);
 
@@ -457,10 +457,12 @@ class UserCreationService
      *
      * @param User $user
      * @param User|null $actor
+     * @param bool $asReset False when these are the account's first credentials (e.g. after a bulk upload),
+     *                      so the message reads as a new account rather than a reset.
      * @return array<string, mixed>
      * @throws HttpException
      */
-    public function resendCredentials(User $user, ?User $actor = null): array
+    public function resendCredentials(User $user, ?User $actor = null, bool $asReset = true): array
     {
         if (! $user->is_active || ! $user->can_login) {
             throw new HttpException(422, 'Cannot resend credentials for an inactive or disabled user.');
@@ -475,7 +477,7 @@ class UserCreationService
         DB::transaction(function () use ($user, $newTempPassword, $actor) {
             $user->password = Hash::make($newTempPassword);
             $user->must_change_password = true;
-            $user->temp_password_expires_at = now()->addHours(72);
+            $user->temp_password_expires_at = now()->addHours((int) config('auth.temp_password_expiry_hours', 72));
             $user->password_changed_at = now();
             $user->failed_login_attempts = 0;
             $user->lockout_until = null;
@@ -506,9 +508,10 @@ class UserCreationService
         $this->dataProjectionService->syncCredentialChange($user, $user->password);
 
         // 2. Dispatch credentials via email (preferred) or SMS fallback
-        $channel = $this->securityService->deliverTemporaryPassword($user, $newTempPassword, true, $actor);
+        $channel = $this->securityService->deliverTemporaryPassword($user, $newTempPassword, $asReset, $actor);
         $delivery = $user->credential_delivery ?? ['status' => 'submitted', 'channel' => $channel];
         $delivered = ($delivery['status'] ?? null) === 'submitted';
+        $this->recordCredentialDelivery($user, $delivered);
 
         return [
             'status' => 'success',
@@ -848,8 +851,25 @@ class UserCreationService
     }
 
     /**
+     * Track first-credential delivery for accounts created by a bulk upload (credentials_status set).
+     * Written directly so it does not bump the optimistic-lock version or re-run observers.
+     */
+    protected function recordCredentialDelivery(User $user, bool $delivered): void
+    {
+        if ($user->credentials_status === null || $user->credentials_status === 'SENT') {
+            return;
+        }
+
+        $values = $delivered
+            ? ['credentials_status' => 'SENT', 'credentials_sent_at' => now()]
+            : ['credentials_status' => 'FAILED'];
+        User::whereKey($user->id)->update($values);
+        $user->forceFill($values)->syncOriginal();
+    }
+
+    /**
      * Admin-initiated password reset for any user (staff or admin):
-     * generates a temp password, sets 72h expiry, resets 30-day voluntary change quota,
+     * generates a temp password, sets configured expiry (auth.temp_password_expiry_hours), resets 30-day voluntary change quota,
      * revokes all DB sessions & JWTs, locks password in allow_giam_passwords projects,
      * and delivers via email/SMS.
      *
@@ -868,7 +888,7 @@ class UserCreationService
         DB::transaction(function () use ($user, $newTempPassword, $reason, $actor) {
             $user->password = Hash::make($newTempPassword);
             $user->must_change_password = true;
-            $user->temp_password_expires_at = now()->addHours(72);
+            $user->temp_password_expires_at = now()->addHours((int) config('auth.temp_password_expiry_hours', 72));
             $user->password_change_count = 0;
             $user->password_change_window_start = null;
             $user->password_changed_at = now();
@@ -897,6 +917,7 @@ class UserCreationService
         $this->dataProjectionService->syncCredentialChange($user, $user->password);
         $channel = $this->securityService->deliverTemporaryPassword($user, $newTempPassword, true, $actor);
         $delivery = $user->credential_delivery ?? ['status' => 'submitted', 'channel' => $channel];
+        $this->recordCredentialDelivery($user, ($delivery['status'] ?? null) === 'submitted');
 
         return [
             'status' => 'success',
