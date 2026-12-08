@@ -95,7 +95,7 @@ class PasswordSecurityService
      */
     public function deliverTemporaryPassword(User $user, string $tempPassword, bool $isReset = false, ?User $actor = null): string
     {
-        $expiresAt = $user->temp_password_expires_at ?? now()->addHours(72);
+        $expiresAt = $user->temp_password_expires_at ?? now()->addHours((int) config('auth.temp_password_expiry_hours', 72));
         $expirySriLanka = $expiresAt->copy()->timezone('Asia/Colombo')->format('j M Y, g:i A');
 
         if (! empty($user->email)) {

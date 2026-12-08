@@ -109,10 +109,10 @@ class PasswordResetAssistanceService
                 ? $this->securityService->generateSmsTemporaryPassword()
                 : $this->securityService->generateTemporaryPassword();
 
-            // Update user password hash, set must_change_password = true, 72h expiry, reset 30-day change quota
+            // Update user password hash, set must_change_password = true, configured expiry (auth.temp_password_expiry_hours), reset 30-day change quota
             $targetUser->password = Hash::make($tempPassword);
             $targetUser->must_change_password = true;
-            $targetUser->temp_password_expires_at = now()->addHours(72);
+            $targetUser->temp_password_expires_at = now()->addHours((int) config('auth.temp_password_expiry_hours', 72));
             $targetUser->password_change_count = 0;
             $targetUser->password_change_window_start = null;
             $targetUser->password_changed_at = now();
