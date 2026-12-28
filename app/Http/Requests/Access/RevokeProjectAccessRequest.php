@@ -24,6 +24,7 @@ class RevokeProjectAccessRequest extends FormRequest
         return [
             'reason' => ['nullable', 'string', 'max:255'],
             'version' => ['nullable', 'integer'],
+            'remove_from_project' => ['sometimes', 'boolean'],
         ];
     }
 }

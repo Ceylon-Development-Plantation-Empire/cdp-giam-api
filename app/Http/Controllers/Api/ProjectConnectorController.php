@@ -8,6 +8,7 @@ use App\Models\Project;
 use App\Models\ProjectConnectorConfig;
 use App\Models\User;
 use App\Services\Audit\AuditLoggerService;
+use App\Services\Connectors\ApiProjectConnector;
 use App\Services\Connectors\LaravelSpatieConnector;
 use App\Services\Connectors\ProjectUserLinkService;
 use Illuminate\Http\JsonResponse;
@@ -40,16 +41,14 @@ class ProjectConnectorController extends Controller
         $config = ProjectConnectorConfig::firstOrNew(['project_id' => $project->id]);
         $before = $config->exists ? $this->present($config) : null;
 
-        $config->fill([
-            'driver' => $data['driver'] ?? 'laravel_spatie',
-            'db_host' => $data['db_host'],
-            'db_port' => $data['db_port'] ?? 3306,
-            'db_database' => $data['db_database'],
-            'db_username' => $data['db_username'],
-            'settings' => array_filter((array) ($data['settings'] ?? []), fn ($v) => $v !== null && $v !== ''),
-            'is_enabled' => $data['is_enabled'] ?? $config->is_enabled ?? false,
-            'updated_by' => $request->user()->id,
-        ]);
+        // The request has already resolved the driver. Anything else left out keeps its saved value.
+        $config->fill(array_intersect_key($data, array_flip(['driver', 'db_host', 'db_database', 'db_username', 'is_enabled'])));
+        $config->db_port = $data['db_port'] ?? $config->db_port ?? 3306;
+        $config->is_enabled ??= false;
+        if (array_key_exists('settings', $data) || ! $config->exists) {
+            $config->settings = array_filter((array) ($data['settings'] ?? []), fn ($v) => $v !== null && $v !== '');
+        }
+        $config->updated_by = $request->user()->id;
         if (! empty($data['db_password'])) {
             $config->setDbPassword($data['db_password']);
         }
@@ -75,7 +74,7 @@ class ProjectConnectorController extends Controller
         $project = $this->project($projectId);
         $config = ProjectConnectorConfig::where('project_id', $project->id)->firstOrFail();
 
-        $result = (new LaravelSpatieConnector($config))->testConnection();
+        $result = ($config->driver === 'api' ? new ApiProjectConnector($config) : new LaravelSpatieConnector($config))->testConnection();
 
         $config->forceFill([
             'last_tested_at' => now(),
@@ -98,10 +97,16 @@ class ProjectConnectorController extends Controller
 
     public function users(Request $request, int|string $projectId): JsonResponse
     {
-        $request->validate(['search' => ['nullable', 'string', 'max:100']]);
+        $data = $request->validate([
+            'search' => ['nullable', 'string', 'max:100'],
+            'page' => ['nullable', 'integer', 'min:1'],
+            'per_page' => ['nullable', 'integer', 'between:1,200'],
+        ]);
         $project = $this->project($projectId);
 
-        return response()->json(['data' => $this->linkService->preview($project, $request->query('search'))]);
+        return response()->json($this->linkService->preview(
+            $project, $data['search'] ?? null, (int) ($data['page'] ?? 1), (int) ($data['per_page'] ?? 50)
+        ));
     }
 
     public function link(Request $request, int|string $projectId): JsonResponse

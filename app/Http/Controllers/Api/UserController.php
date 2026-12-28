@@ -159,7 +159,7 @@ class UserController extends Controller
             $user->delete();
             \App\Services\Auth\SimpleJwtService::revokeAllForUser($user->id);
 
-            // Security rule: Explicitly revoke all active project accesses and dispatch downstream outbox sync jobs
+            // Revoke every active project access, which blocks SSO. Project accounts are left as they are.
             $activeAccesses = \App\Models\UserProjectAccess::with('project.integration')
                 ->where('user_id', $user->id)
                 ->where('status', 'ACTIVE')
@@ -173,24 +173,6 @@ class UserController extends Controller
                     'revocation_reason' => 'User account deactivated / soft-deleted',
                 ]);
 
-                // Create downstream outbox de-provisioning job
-                $syncJob = \App\Models\SyncJob::create([
-                    'idempotency_key' => (string) \Illuminate\Support\Str::uuid(),
-                    'user_id' => $user->id,
-                    'project_id' => $access->project_id,
-                    'operation' => 'REVOKE_ACCESS',
-                    'payload' => [
-                        'giam_user_id' => $user->id,
-                        'externalRef' => $user->employee_code ?: (string) $user->id,
-                        'username' => $user->username,
-                        'revocation_reason' => 'User account deactivated / soft-deleted',
-                    ],
-                    'status' => 'PENDING',
-                    'attempt_count' => 0,
-                    'max_attempts' => 5,
-                ]);
-
-                \App\Jobs\ExecuteSyncJob::dispatch($syncJob)->afterCommit();
             }
         });
 

@@ -102,6 +102,10 @@ class ProjectAccessAssignmentService
                 );
             }
 
+            if (self::isProtectedRole($role)) {
+                throw new HttpException(422, "GIAM does not assign the [{$role->name}] role. Assign it inside the project.");
+            }
+
             if (! $role->is_active) {
                 throw new HttpException(
                     422,
@@ -231,18 +235,27 @@ class ProjectAccessAssignmentService
      * @return UserProjectAccess
      * @throws OptimisticLockException
      */
+    public static function isProtectedRole(\App\Models\ProjectRole $role): bool
+    {
+        $plain = fn (?string $value) => preg_replace('/[^a-z0-9]/', '', strtolower((string) $value));
+        $protected = (array) config('projects.protected_roles', []);
+
+        return in_array($plain($role->name), $protected, true) || in_array($plain($role->code), $protected, true);
+    }
+
     public function revokeAccess(
         User $user,
         int $projectId,
         User $actor,
         ?string $reason = null,
-        ?int $expectedVersion = null
+        ?int $expectedVersion = null,
+        bool $removeFromProject = false
     ): UserProjectAccess {
         $access = UserProjectAccess::where('user_id', $user->id)
             ->where('project_id', $projectId)
             ->firstOrFail();
 
-        return DB::transaction(function () use ($user, $projectId, $access, $actor, $reason, $expectedVersion) {
+        return DB::transaction(function () use ($user, $projectId, $access, $actor, $reason, $expectedVersion, $removeFromProject) {
             // Optimistic concurrency check
             if ($expectedVersion !== null && (int) $access->version !== (int) $expectedVersion) {
                 throw new OptimisticLockException(
@@ -259,24 +272,27 @@ class ProjectAccessAssignmentService
             $access->setExpectedVersion($expectedVersion);
             $access->save();
 
-            // Transactional outbox sync_jobs record for downstream de-provisioning
-            $syncJob = SyncJob::create([
-                'idempotency_key' => (string) Str::uuid(),
-                'user_id' => $user->id,
-                'project_id' => $projectId,
-                'operation' => 'REVOKE_ACCESS',
-                'payload' => [
-                    'externalRef' => $user->employee_code ?: (string) $user->id,
-                    'username' => $user->username,
-                    'revocation_reason' => $reason,
-                ],
-                'status' => 'PENDING',
-                'attempt_count' => 0,
-                'max_attempts' => 5,
-            ]);
+            // Revoking stops SSO from GIAM only. The account in the project, its roles and its own
+            // login stay as they are unless removal inside the project was explicitly asked for.
+            if ($removeFromProject) {
+                $syncJob = SyncJob::create([
+                    'idempotency_key' => (string) Str::uuid(),
+                    'user_id' => $user->id,
+                    'project_id' => $projectId,
+                    'operation' => 'REVOKE_ACCESS',
+                    'payload' => [
+                        'giam_user_id' => $user->id,
+                        'externalRef' => (string) $user->id,
+                        'username' => $user->username,
+                        'revocation_reason' => $reason,
+                    ],
+                    'status' => 'PENDING',
+                    'attempt_count' => 0,
+                    'max_attempts' => 5,
+                ]);
 
-            // Dispatch fast asynchronous queue job (processes immediately once transaction commits)
-            \App\Jobs\ExecuteSyncJob::dispatch($syncJob)->afterCommit();
+                \App\Jobs\ExecuteSyncJob::dispatch($syncJob)->afterCommit();
+            }
 
             // Audit log
             $this->auditLogger->log(

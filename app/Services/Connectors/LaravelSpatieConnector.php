@@ -12,10 +12,10 @@ use Throwable;
  * Reads users and roles from a Laravel + Spatie Permission project's database and links
  * an existing project user to a GIAM user. Project code is not touched.
  *
- * The only write is linkUser(): it sets giam_user_id (and identity_source = 'giam'
+ * The only write is linkUser(): it sets giam_user_id (and identity_source = 'giam_linked'
  * when that column exists) on one row of the project's users table.
  */
-class LaravelSpatieConnector
+class LaravelSpatieConnector implements ProjectConnector
 {
     /** @var array<string, string|null> */
     private array $map;
@@ -97,13 +97,12 @@ class LaravelSpatieConnector
     }
 
     /**
-     * Project users with their role ids / names.
-     *
-     * @return array<int, array<string, mixed>>
+     * One page of project users with their role ids / names.
      */
-    public function listUsers(?string $search = null, int $limit = 500): array
+    public function listPage(?string $search = null, int $page = 1, int $perPage = 50): array
     {
-        $idCol = $this->map['id_column'];
+        $page = max(1, $page);
+        $perPage = max(1, min($perPage, 200));
         $query = $this->db()->table($this->map['users_table'])->select($this->selectColumns());
 
         if ($search !== null && trim($search) !== '') {
@@ -117,9 +116,24 @@ class LaravelSpatieConnector
             });
         }
 
-        $rows = $query->orderBy($idCol)->limit(max(1, min($limit, 2000)))->get();
+        $total = $query->count();
+        $rows = $query->orderBy($this->map['id_column'])->forPage($page, $perPage)->get();
 
-        return $this->attachRoles($rows->map(fn ($r) => $this->normalize((array) $r))->all());
+        return [
+            'data' => $this->attachRoles($rows->map(fn ($r) => $this->normalize((array) $r))->all()),
+            'meta' => ['current_page' => $page, 'per_page' => $perPage, 'total' => $total, 'last_page' => max(1, (int) ceil($total / $perPage))],
+        ];
+    }
+
+    public function allUsers(?string $search = null): iterable
+    {
+        $page = 1;
+        do {
+            $result = $this->listPage($search, $page, 200);
+            foreach ($result['data'] as $row) {
+                yield $row;
+            }
+        } while ($result['data'] !== [] && $page++ < $result['meta']['last_page']);
     }
 
     /**
@@ -139,7 +153,7 @@ class LaravelSpatieConnector
      * Write the GIAM id onto one project user. Refuses when that project user is already
      * linked to another GIAM user, or another project user already holds this GIAM id.
      */
-    public function linkUser(int|string $localId, int $giamUserId): void
+    public function linkUser(int|string $localId, int $giamUserId, ?array $identity = null): void
     {
         $giamCol = $this->col('giam_id_column');
         if (! $giamCol) {
@@ -166,7 +180,7 @@ class LaravelSpatieConnector
 
             $update = [$giamCol => $giamUserId];
             if ($src = $this->col('identity_source_column')) {
-                $update[$src] = 'giam';
+                $update[$src] = 'giam_linked';
             }
             $db->table($table)->where($idCol, $localId)->update($update);
         });
