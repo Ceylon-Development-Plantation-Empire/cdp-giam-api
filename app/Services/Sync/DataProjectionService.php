@@ -82,6 +82,10 @@ class DataProjectionService
      */
     public function syncCredentialChange(User $user, string $passwordHash): array
     {
+        if (! config('projects.password_sync')) {
+            return [];
+        }
+
         // A temporary password lives only in GIAM and is never sent. A reset to a temporary
         // password must still stop the OLD password from working in projects, so projects get
         // a lock verifier instead: a bcrypt hash of a random secret that is thrown away at once.

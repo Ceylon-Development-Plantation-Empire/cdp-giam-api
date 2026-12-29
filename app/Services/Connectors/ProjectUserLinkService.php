@@ -18,28 +18,32 @@ use Symfony\Component\HttpKernel\Exception\HttpException;
 class ProjectUserLinkService
 {
     public function __construct(
-        protected AuditLoggerService $auditLogger
+        protected AuditLoggerService $auditLogger,
+        protected IdentityMatcher $matcher
     ) {}
 
-    public function connectorFor(Project $project, bool $requireEnabled = true): LaravelSpatieConnector
+    public function connectorFor(Project $project, bool $requireEnabled = true): ProjectConnector
     {
         $config = ProjectConnectorConfig::where('project_id', $project->id)->first();
         if (! $config || ($requireEnabled && ! $config->is_enabled)) {
-            throw new HttpException(422, "No enabled database connector for project [{$project->code}].");
+            throw new HttpException(422, "No enabled connector for project [{$project->code}].");
         }
 
-        return new LaravelSpatieConnector($config);
+        return $config->driver === 'api'
+            ? new ApiProjectConnector($config)
+            : new LaravelSpatieConnector($config);
     }
 
     /**
      * Project users with a suggested GIAM match (employee code, then email, then username)
      * and the GIAM project role their project role maps to.
      *
-     * @return array<int, array<string, mixed>>
+     * @return array{data: array<int, array<string, mixed>>, meta: array<string, int>}
      */
-    public function preview(Project $project, ?string $search = null): array
+    public function preview(Project $project, ?string $search = null, int $page = 1, int $perPage = 50): array
     {
-        $rows = $this->connectorFor($project)->listUsers($search);
+        $result = $this->connectorFor($project)->listPage($search, $page, $perPage);
+        $rows = $result['data'];
         $roles = ProjectRole::where('project_id', $project->id)->get();
 
         // Two queries for the whole list instead of several per project user
@@ -48,7 +52,7 @@ class ProjectUserLinkService
             ->whereIn('user_id', $index['id']->keys())
             ->pluck('status', 'user_id');
 
-        return array_map(function (array $row) use ($roles, $index, $statusByUser) {
+        $data = array_map(function (array $row) use ($roles, $index, $statusByUser) {
             [$match, $matchedBy] = $this->findGiamMatch($row, $index);
             $mapped = $this->mapRoles($row, $roles);
             $linkedUser = $row['giam_user_id'] ? $index['id']->get((int) $row['giam_user_id']) : null;
@@ -61,12 +65,14 @@ class ProjectUserLinkService
                 'giam_access_status' => $match ? ($statusByUser[$match->id] ?? null) : null,
             ]);
         }, $rows);
+
+        return ['data' => $data, 'meta' => $result['meta']];
     }
 
     /**
      * Link one project user to one GIAM user and store the project's role in GIAM.
      */
-    public function link(Project $project, int|string $localId, User $giamUser, User $actor, ?int $roleId = null): UserProjectAccess
+    public function link(Project $project, int|string $localId, User $giamUser, ?User $actor, ?int $roleId = null, ?array $identity = null): UserProjectAccess
     {
         $connector = $this->connectorFor($project);
         $row = $connector->findUser($localId);
@@ -95,13 +101,13 @@ class ProjectUserLinkService
         $existing = UserProjectAccess::where('user_id', $giamUser->id)->where('project_id', $project->id)->first();
         $before = $existing?->load('roles')->toArray();
 
-        $access = DB::transaction(function () use ($connector, $localId, $giamUser, $project, $role, $actor, $existing) {
+        $access = DB::transaction(function () use ($connector, $localId, $giamUser, $project, $role, $actor, $existing, $identity) {
             $access = $existing ?? new UserProjectAccess([
                 'user_id' => $giamUser->id,
                 'project_id' => $project->id,
             ]);
             $access->status = 'ACTIVE';
-            $access->assigned_by = $actor->id;
+            $access->assigned_by = $actor?->id ?? $access->assigned_by;
             $access->assigned_at = $access->assigned_at ?? now();
             $access->revoked_by = null;
             $access->revoked_at = null;
@@ -112,7 +118,7 @@ class ProjectUserLinkService
             $access->roles()->sync([$role->id => ['external_role_id' => $role->external_role_id]]);
 
             // Last step: write giam_user_id into the project. If it fails, GIAM rolls back too.
-            $connector->linkUser($localId, $giamUser->id);
+            $connector->linkUser($localId, $giamUser->id, $identity);
 
             return $access;
         });
@@ -126,7 +132,7 @@ class ProjectUserLinkService
             status: 'SUCCESS',
             projectId: $project->id,
             metadata: ['project_local_user_id' => (string) $localId, 'project_role' => $role->name],
-            actorUserId: $actor->id
+            actorUserId: $actor?->id
         );
 
         return $access->fresh('roles');
@@ -143,8 +149,9 @@ class ProjectUserLinkService
         if (! $row) {
             throw new HttpException(404, 'Project user not found.');
         }
+        // Already unlinked: repeating the request succeeds and changes nothing.
         if ($row['giam_user_id'] === null) {
-            throw new HttpException(422, 'This project user is not linked.');
+            return;
         }
         $giamUserId = $row['giam_user_id'];
 
@@ -191,7 +198,7 @@ class ProjectUserLinkService
             $result['skipped'][] = ['local_id' => $row['local_id'], 'username' => $row['username'], 'reason' => $reason];
         };
 
-        foreach ($this->connectorFor($project)->listUsers(null, 2000) as $row) {
+        foreach ($this->connectorFor($project)->allUsers() as $row) {
             if ($row['giam_user_id'] === null) {
                 continue;
             }
@@ -250,36 +257,59 @@ class ProjectUserLinkService
     }
 
     /**
-     * Find the project user matching a GIAM user (for automatic linking on 409).
+     * For a create that hit "already exists": link the project account when it is certainly the
+     * same person. Only giam_user_id is written in the project, and GIAM takes over the role the
+     * account already has there. Anything doubtful is returned for an admin to decide.
      *
-     * @return array<string, mixed>|null
+     * @return array{linked: bool, local_id?: int|string, reason?: string}
      */
-    public function findProjectUserFor(Project $project, User $user): ?array
+    public function autoLink(Project $project, User $user): array
     {
         $connector = $this->connectorFor($project);
-        foreach ([$user->employee_code, $user->email, $user->username] as $term) {
-            if (! $term) {
-                continue;
-            }
-            foreach ($connector->listUsers($term, 20) as $row) {
-                if ($row['giam_user_id'] !== null && $row['giam_user_id'] !== $user->id) {
-                    continue;
-                }
-                if (($user->employee_code && strcasecmp((string) $row['employee_code'], $user->employee_code) === 0)
-                    || ($user->email && strcasecmp((string) $row['email'], $user->email) === 0)
-                    || strcasecmp((string) $row['username'], $user->username) === 0) {
-                    return $row;
+        $manual = fn (string $reason) => ['linked' => false, 'reason' => $reason];
+
+        $candidates = [];
+        foreach ($this->matcher->identityOf($user) as $term) {
+            foreach ($connector->allUsers($term) as $row) {
+                $sharesIdentifier = $this->matcher->compare($user, $row)['matched'] !== [];
+                if ($sharesIdentifier || $row['giam_user_id'] === $user->id) {
+                    $candidates[(string) $row['local_id']] = $row;
                 }
             }
         }
 
-        return null;
+        if ($candidates === []) {
+            return $manual('No matching project account was found.');
+        }
+        if (count($candidates) > 1) {
+            return $manual('Several project accounts match (ids ' . implode(', ', array_keys($candidates)) . ').');
+        }
+
+        $row = reset($candidates);
+        $id = $row['local_id'];
+        $match = $this->matcher->compare($user, $row);
+
+        if ($row['giam_user_id'] !== null && $row['giam_user_id'] !== $user->id) {
+            return $manual("Project account {$id} is linked to another GIAM user.");
+        }
+        if ($match['conflicts'] !== []) {
+            return $manual("Project account {$id} differs in: " . implode(', ', $match['conflicts']) . '.');
+        }
+        if (! $match['verified']) {
+            return $manual("Project account {$id} matches on too little to link automatically.");
+        }
+        if (! $row['is_active']) {
+            return $manual("Project account {$id} is inactive.");
+        }
+        if ($this->mapRoles($row, ProjectRole::where('project_id', $project->id)->get())->count() !== 1) {
+            return $manual("Project account {$id} does not have exactly one role known to GIAM.");
+        }
+
+        $this->link($project, $id, $user, null, null, $this->matcher->identityOf($user));
+
+        return ['linked' => true, 'local_id' => $id];
     }
 
-    /**
-     * @param array<string, mixed> $row
-     * @return array{0: ?User, 1: ?string}
-     */
     /**
      * GIAM users that any of these project rows could match, keyed for lookup without further queries.
      *
@@ -310,6 +340,7 @@ class ProjectUserLinkService
     /**
      * @param array<string, mixed> $row
      * @param array<string, \Illuminate\Support\Collection<string|int, User>> $index
+     * @return array{0: ?User, 1: ?string}
      */
     protected function findGiamMatch(array $row, array $index): array
     {
