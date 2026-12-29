@@ -8,6 +8,7 @@ use App\Http\Controllers\Api\DatabaseManagementController;
 use App\Http\Controllers\Api\DraftController;
 use App\Http\Controllers\Api\EmployeeController;
 use App\Http\Controllers\Api\GiamRbacController;
+use App\Http\Controllers\Api\Integrations\ProjectIdentityController;
 use App\Http\Controllers\Api\Integrations\ProjectResourceController;
 use App\Http\Controllers\Api\OrganizationMasterDataController;
 use App\Http\Controllers\Api\PasswordResetAssistanceAdminController;
@@ -303,6 +304,11 @@ Route::prefix('v1')->group(function () {
     });
 
     // Inbound Project Resource APIs (Authenticated via X-API-KEY)
+    // Project backend to GIAM: check one linked person before acting for them.
+    Route::get('integrations/users/{giamUserId}', [ProjectIdentityController::class, 'show'])
+        ->whereNumber('giamUserId')
+        ->middleware(['project.api_key', 'throttle:project-resource-api']);
+
     Route::prefix('integrations/resources')->middleware(['project.api_key', 'throttle:project-resource-api'])->group(function () {
         // Employee master resources
         Route::middleware('project.resource:employees:read')->group(function () {

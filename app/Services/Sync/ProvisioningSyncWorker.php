@@ -21,7 +21,7 @@ use Illuminate\Support\Str;
  * - PROCESSING: Atomic claim state set by worker preventing concurrent duplicate execution.
  * - SUCCESS: Terminal success on downstream HTTP 2xx. Promotes UserProjectAccess to ACTIVE
  *   (for CREATE_USER and ASSIGN_ACCESS) or REVOKED (for REVOKE_ACCESS).
- * - RETRYING: Temporary failure with exponential backoff delay (1m, 5m, 15m, 1h).
+ * - RETRYING: Temporary failure with exponential backoff delay (1m, 2m, 5m, 15m).
  * - FAILED: Terminal failure when attempt_count >= max_attempts (5) or configuration missing.
  *
  * NOTE: Statuses 'IN_PROGRESS' and 'COMPLETED' are not part of the SyncJob schema/runtime.
@@ -113,10 +113,14 @@ class ProvisioningSyncWorker
             return true;
         }
 
-        if ($syncJob->operation === 'SYNC_CREDENTIAL' && ! ($integration->allow_giam_passwords ?? false)) {
+        $sendsPasswords = config('projects.password_sync') && ($integration->allow_giam_passwords ?? false);
+
+        if ($syncJob->operation === 'SYNC_CREDENTIAL' && ! $sendsPasswords) {
             $syncJob->update([
                 'status' => 'SUCCESS',
-                'last_error' => 'Skipped: Project allow_giam_passwords is disabled.',
+                'last_error' => ($integration->allow_giam_passwords ?? false)
+                    ? 'Skipped: GIAM passwords are not sent to any project.'
+                    : 'Skipped: allow_giam_passwords is disabled for this project.',
                 'processed_at' => now(),
             ]);
             return true;
@@ -197,6 +201,13 @@ class ProvisioningSyncWorker
                 default => throw new Exception("Unsupported operation [{$syncJob->operation}]"),
             };
 
+            // The project has no account for this person (never created, or unlinked since):
+            // create it. The duplicate check on create still applies.
+            $createdInstead = $syncJob->operation === 'ASSIGN_ACCESS' && $response->status() === 404;
+            if ($createdInstead) {
+                $response = $client->post("{$prefix}/users", $outboundPayload);
+            }
+
             $statusCode = $response->status();
             $responseBody = Str::limit($response->body(), 2000, '');
 
@@ -242,11 +253,16 @@ class ProvisioningSyncWorker
                     }
                 }
 
+                // The project kept the role an account already had: record that role, not ours.
+                if ($access && $response->json('roles_applied') === false) {
+                    $this->adoptProjectRole($syncJob, $access, (array) $response->json('role_ids'));
+                }
+
                 // Push the user's own (bcrypt) password after CREATE_USER / ASSIGN_ACCESS when the project
                 // accepts GIAM passwords. A temporary password is never sent: until the user sets their
                 // own password in GIAM, the project keeps its current password for them.
                 if (in_array($syncJob->operation, ['CREATE_USER', 'ASSIGN_ACCESS']) && $user
-                    && ($integration->allow_giam_passwords ?? false)
+                    && $sendsPasswords
                     && ! DataProjectionService::isTemporaryPassword($user)
                     && DataProjectionService::isPushableVerifier($user->password)) {
                     $credPayload = [
@@ -314,14 +330,17 @@ class ProvisioningSyncWorker
             $errorMessage = $e->getMessage();
         }
 
-        // 409 on create = the project already has this person as a local user. When the project
-        // has a database connector, link that row to the GIAM user and retry straight away.
-        if ($statusCode === 409 && $syncJob->operation === 'CREATE_USER' && $user
-            && $this->autoLinkExistingProjectUser($syncJob, $project, $user)) {
-            return false;
+        // 409 on create = the project already has this person as a local user. With a connector,
+        // creating is never repeated: the account is linked, or left for an admin to link.
+        if ($statusCode === 409 && $user
+            && ($syncJob->operation === 'CREATE_USER' || ($createdInstead ?? false))) {
+            $outcome = $this->resolveExistingProjectUser($syncJob, $project, $user, $responseBody);
+            if ($outcome !== null) {
+                return $outcome;
+            }
         }
 
-        // Handle Failure & Stated Exponential Backoff: 1m, 5m, 15m, 1h, then FAILED
+        // Handle Failure & Stated Exponential Backoff: 1m, 2m, 5m, 15m, then FAILED
         $isMaxAttempts = ($newAttempt >= $syncJob->max_attempts);
         $nextStatus = $isMaxAttempts ? 'FAILED' : 'RETRYING';
         $nextRetryAt = null;
@@ -329,11 +348,11 @@ class ProvisioningSyncWorker
         if (! $isMaxAttempts) {
             $delays = [
                 1 => 60,    // 1m
-                2 => 300,   // 5m
-                3 => 900,   // 15m
-                4 => 3600,  // 1h
+                2 => 120,   // 2m
+                3 => 300,   // 5m
+                4 => 900,   // 15m
             ];
-            $delaySeconds = $delays[$newAttempt] ?? 3600;
+            $delaySeconds = $delays[$newAttempt] ?? 900;
             $nextRetryAt = now()->addSeconds($delaySeconds);
         }
 
@@ -369,49 +388,77 @@ class ProvisioningSyncWorker
     }
 
     /**
-     * Link the matching, not-yet-linked project user (employee code, email, then username)
-     * to the GIAM user and schedule an immediate retry. Returns false when nothing was linked.
+     * Project roles belong to the project. When it reports that it left an account's roles as
+     * they were, GIAM shows that role if exactly one of them is in its catalogue.
+     *
+     * @param array<int, string|int> $externalRoleIds
      */
-    protected function autoLinkExistingProjectUser(SyncJob $syncJob, \App\Models\Project $project, \App\Models\User $user): bool
+    protected function adoptProjectRole(SyncJob $syncJob, UserProjectAccess $access, array $externalRoleIds): void
     {
-        $config = \App\Models\ProjectConnectorConfig::where('project_id', $project->id)->where('is_enabled', true)->first();
-        if (! $config) {
-            return false;
+        $roles = \App\Models\ProjectRole::where('project_id', $syncJob->project_id)
+            ->where('is_active', true)
+            ->whereIn('external_role_id', array_map('strval', $externalRoleIds))
+            ->get();
+
+        if ($roles->count() === 1) {
+            $role = $roles->first();
+            $access->roles()->sync([$role->id => ['external_role_id' => $role->external_role_id]]);
+        }
+
+        $syncJob->update(['last_error' => 'The project kept the existing role of this account.']);
+    }
+
+    /**
+     * Settle a "user already exists" answer through the project's connector.
+     *
+     * @return bool|null true = linked, false = an admin must link; null = no connector or the
+     *                   project could not be reached, so the normal backoff applies.
+     */
+    protected function resolveExistingProjectUser(SyncJob $syncJob, \App\Models\Project $project, \App\Models\User $user, ?string $responseBody): ?bool
+    {
+        $hasConnector = \App\Models\ProjectConnectorConfig::where('project_id', $project->id)->where('is_enabled', true)->exists();
+        if (! $hasConnector) {
+            return null;
         }
 
         try {
-            $linker = app(\App\Services\Connectors\ProjectUserLinkService::class);
-            $row = $linker->findProjectUserFor($project, $user);
-            // Only a row with no GIAM id yet. An already-linked row means the 409 has another cause.
-            if (! $row || $row['giam_user_id'] !== null) {
-                return false;
+            $result = app(\App\Services\Connectors\ProjectUserLinkService::class)->autoLink($project, $user);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+            if ($e->getStatusCode() >= 500) {
+                Log::warning("Auto-link failed for sync_job [{$syncJob->id}]: " . $e->getMessage());
+
+                return null;
             }
-            $linker->connectorFor($project)->linkUser($row['local_id'], $user->id);
+            $result = ['linked' => false, 'reason' => $e->getMessage()];
         } catch (\Throwable $e) {
             Log::warning("Auto-link failed for sync_job [{$syncJob->id}]: " . $e->getMessage());
 
-            return false;
+            return null;
         }
 
+        $linked = $result['linked'];
         $syncJob->update([
-            'status' => 'RETRYING',
-            'last_error' => 'Linked existing project user; retrying.',
-            'next_retry_at' => now(),
+            'status' => $linked ? 'SUCCESS' : 'FAILED',
+            'http_status_code' => 409,
+            'response_body' => $responseBody,
+            'last_error' => $linked
+                ? 'Linked the existing project account; its details and role were kept.'
+                : 'Needs manual linking (Link Project Users): ' . $result['reason'],
+            'next_retry_at' => null,
+            'processed_at' => now(),
         ]);
 
         $this->auditLogger->log(
-            action: 'PROJECT_USER_AUTO_LINKED',
+            action: $linked ? 'PROJECT_USER_AUTO_LINKED' : 'PROJECT_USER_LINK_NEEDS_REVIEW',
             entityType: 'SyncJob',
             entityId: (string) $syncJob->id,
             beforeData: null,
-            afterData: ['user_id' => $user->id, 'project_local_user_id' => (string) $row['local_id']],
-            status: 'SUCCESS',
+            afterData: ['user_id' => $user->id] + $result,
+            status: $linked ? 'SUCCESS' : 'FAILED',
             projectId: $project->id,
             actorUserId: null
         );
 
-        \App\Jobs\ExecuteSyncJob::dispatch($syncJob)->afterCommit();
-
-        return true;
+        return $linked;
     }
 }

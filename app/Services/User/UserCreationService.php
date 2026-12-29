@@ -818,25 +818,23 @@ class UserCreationService
                     $access->save();
                 }
 
-                $payload = ($isDeactivation || $isReactivation)
-                    ? [
-                        'giam_user_id' => $user->id,
-                        'externalRef' => $user->employee_code ?: (string) $user->id,
-                        'username' => $user->username,
-                        'is_active' => (bool) $user->is_active,
-                        'can_login' => (bool) $user->can_login,
-                    ]
-                    : $this->dataProjectionService->project(
-                        $user,
-                        $project,
-                        $access->roles()->pluck('project_roles.id')->all()
-                    );
+                // Deactivation and reactivation act on GIAM sign-in and SSO only. Nothing is sent,
+                // so the project's account, roles and password stay as the project has them.
+                if ($isDeactivation || $isReactivation) {
+                    continue;
+                }
+
+                $payload = $this->dataProjectionService->project(
+                    $user,
+                    $project,
+                    $access->roles()->pluck('project_roles.id')->all()
+                );
 
                 $syncJob = \App\Models\SyncJob::create([
                     'idempotency_key' => (string) \Illuminate\Support\Str::uuid(),
                     'user_id' => $user->id,
                     'project_id' => $project->id,
-                    'operation' => $isDeactivation ? 'DEACTIVATE_USER' : ($isReactivation ? 'REACTIVATE_USER' : 'UPDATE_USER'),
+                    'operation' => 'UPDATE_USER',
                     'payload' => $payload,
                     'status' => 'PENDING',
                     'attempt_count' => 0,

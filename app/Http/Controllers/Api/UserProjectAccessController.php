@@ -120,12 +120,15 @@ class UserProjectAccessController extends Controller
             projectId: $projectId,
             actor: $request->user(),
             reason: $request->input('reason'),
-            expectedVersion: $request->input('version') !== null ? $request->integer('version') : null
+            expectedVersion: $request->input('version') !== null ? $request->integer('version') : null,
+            removeFromProject: $request->boolean('remove_from_project')
         );
 
         return response()->json([
             'status' => 'success',
-            'message' => 'Project access has been revoked and queued for de-provisioning.',
+            'message' => $request->boolean('remove_from_project')
+                ? 'Project access revoked. Removal inside the project is queued.'
+                : 'Project access revoked. The project account is unchanged.',
             'data' => new UserProjectAccessResource($access),
         ]);
     }

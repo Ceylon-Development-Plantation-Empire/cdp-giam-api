@@ -2,6 +2,14 @@
 
 return [
 
+    // GIAM and every project keep separate credentials, so no password or hash is sent to a
+    // project. architecture.md 2.2.1 describes such a sync; turning this on restores it for
+    // projects whose integration also has allow_giam_passwords.
+    'password_sync' => (bool) env('GIAM_PROJECT_PASSWORD_SYNC', false),
+
+    // Project roles GIAM never assigns, compared without case, spaces, dashes or underscores.
+    'protected_roles' => ['superadmin'],
+
     /*
     |--------------------------------------------------------------------------
     | Approved Downstream Project Registry
